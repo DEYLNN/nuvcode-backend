@@ -15,6 +15,7 @@ use crate::types::provider::ProviderMetadata;
 use super::auth::BjtCredential;
 use super::client::BjtClient;
 use super::constants;
+use super::guard::ResellerGuard;
 use super::mapper::BjtMapper;
 
 /// Bajingan Tech provider — locks keys on 401/403 (dead/invalid credentials).
@@ -28,6 +29,8 @@ pub struct BjtProvider {
     keys: KeyManager,
     client: BjtClient,
     mapper: BjtMapper,
+    /// Self-imposed upstream-ban guard (request volume + model diversity).
+    guard: ResellerGuard,
 }
 
 impl BjtProvider {
@@ -54,6 +57,33 @@ impl BjtProvider {
             keys: KeyManager::new_with_pool(keys, constants::PROVIDER_ID, Some((*db).clone())),
             client: BjtClient::new(),
             mapper: BjtMapper,
+            guard: ResellerGuard::from_env(),
+        }
+    }
+
+    /// Refuse the request locally when our own budget would push the key into the
+    /// upstream "reseller pattern" that triggers SpamGuard auto-bans. Returns 429
+    /// so a combo falls through to its next tier; never locks the key.
+    fn admit_or_reject(&self, request: &ChatCompletionRequest) -> Result<(), GatewayError> {
+        let model = request
+            .model
+            .strip_prefix("bjt/")
+            .unwrap_or(&request.model);
+        match self.guard.admit(model) {
+            Ok(()) => Ok(()),
+            Err(reason) => {
+                let (reqs, models) = self.guard.snapshot();
+                tracing::warn!(
+                    "BJT GUARD: refusing {} (window: {} req, {} models) — {}",
+                    model, reqs, models, reason
+                );
+                Err(GatewayError::ProviderHttpError {
+                    status: 429,
+                    body: reason,
+                    provider: constants::PROVIDER_ID.to_string(),
+                    key_id: None,
+                })
+            }
         }
     }
 
@@ -80,6 +110,7 @@ impl Provider for BjtProvider {
         &self,
         request: ChatCompletionRequest,
     ) -> Result<ChatResult, GatewayError> {
+        self.admit_or_reject(&request)?;
         let body = self.mapper.build_body(&request, false);
         let mut failed: Vec<FailedKeyAttempt> = Vec::new();
         let mut excluded: Vec<String> = Vec::new();
@@ -147,6 +178,7 @@ impl Provider for BjtProvider {
         &self,
         request: ChatCompletionRequest,
     ) -> Result<ChatStreamResult, GatewayError> {
+        self.admit_or_reject(&request)?;
         let body = self.mapper.build_body(&request, true);
         let mut failed: Vec<FailedKeyAttempt> = Vec::new();
         let mut excluded: Vec<String> = Vec::new();
