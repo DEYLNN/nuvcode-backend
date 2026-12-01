@@ -32,7 +32,10 @@ pub async fn init(database_url: &str) -> anyhow::Result<PgPool> {
 }
 
 /// Load active API keys for a provider
-pub async fn load_provider_keys(pool: &PgPool, provider_id: &str) -> anyhow::Result<Vec<models::ApiKey>> {
+pub async fn load_provider_keys(
+    pool: &PgPool,
+    provider_id: &str,
+) -> anyhow::Result<Vec<models::ApiKey>> {
     let keys = sqlx::query_as::<_, models::ApiKey>(
         "SELECT id, provider_id, key_value, label, is_active, last_used_at, consecutive_use_count, consecutive_error_count, created_at, updated_at
          FROM api_keys WHERE provider_id = $1 AND is_active = true ORDER BY created_at"
@@ -73,7 +76,7 @@ pub async fn count_total_active_keys(pool: &PgPool) -> i64 {
 pub async fn count_keys_per_provider(pool: &PgPool) -> Vec<(String, i64, i64)> {
     sqlx::query_as::<_, (String, i64, i64)>(
         "SELECT provider_id, COUNT(*), SUM(CASE WHEN is_active = true THEN 1 ELSE 0 END) \
-         FROM api_keys GROUP BY provider_id ORDER BY provider_id"
+         FROM api_keys GROUP BY provider_id ORDER BY provider_id",
     )
     .fetch_all(pool)
     .await
@@ -92,7 +95,7 @@ pub async fn count_duplicate_groups(pool: &PgPool, provider_id: Option<&str>) ->
                WHERE COALESCE(key_type, 'apikey') != 'oauth' AND provider_id = $1 \
                GROUP BY provider_id, key_value \
                HAVING COUNT(*) > 1\
-             )"
+             )",
         )
         .bind(provider_id.unwrap_or(""))
     } else {
@@ -103,7 +106,7 @@ pub async fn count_duplicate_groups(pool: &PgPool, provider_id: Option<&str>) ->
                WHERE COALESCE(key_type, 'apikey') != 'oauth' \
                GROUP BY provider_id, key_value \
                HAVING COUNT(*) > 1\
-             )"
+             )",
         )
     };
     q.fetch_one(pool).await.unwrap_or(0)
@@ -134,6 +137,9 @@ pub struct UsageEntry {
     pub error_message: Option<String>,
     pub request_body: Option<String>,
     pub response_body: Option<String>,
+    pub requested_model: Option<String>,
+    pub route: Option<String>,
+    pub workspace: Option<String>,
 }
 
 pub async fn save_request_usage(pool: &PgPool, e: &UsageEntry) {
@@ -142,8 +148,8 @@ pub async fn save_request_usage(pool: &PgPool, e: &UsageEntry) {
         "INSERT INTO usage (id, provider_id, model_id, gateway_key_id, status, status_code,
                             prompt_tokens, completion_tokens, total_tokens, latency_ms,
                             endpoint, error_message, request_body, response_body,
-                            provider_api_key_id, ttft_ms)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+                            provider_api_key_id, ttft_ms, requested_model, route, workspace)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
     )
     .bind(format!("usage_{}", uuid::Uuid::new_v4().simple()))
     .bind(&e.provider_id)
@@ -161,6 +167,9 @@ pub async fn save_request_usage(pool: &PgPool, e: &UsageEntry) {
     .bind(&e.response_body)
     .bind(&e.provider_api_key_id)
     .bind(e.ttft_ms)
+    .bind(&e.requested_model)
+    .bind(&e.route)
+    .bind(&e.workspace)
     .execute(pool)
     .await;
 }
@@ -334,6 +343,23 @@ pub struct UsageLatencyRow {
     pub max_ms: i64,
 }
 
+/// Resolve `<node>/<alias>` to the combo's internal name.
+///
+/// Nodes are naming namespaces for workspace model ids: the same alias may exist
+/// on several nodes (devora-01/deepseek-v4-flash, devora-02/deepseek-v4-flash)
+/// with different tiers. Inactive combos do not resolve, so pausing one hides it.
+pub async fn combo_by_node(pool: &PgPool, node: &str, alias: &str) -> Option<String> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT name FROM combos WHERE node = $1 AND alias = $2 AND is_active = true LIMIT 1",
+    )
+    .bind(node)
+    .bind(alias)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+}
+
 pub async fn usage_latency(pool: &PgPool) -> UsageLatencyRow {
     // SQLite has no PERCENTILE_CONT — derive p95 by offsetting into the sorted set.
     let row: Option<UsageLatencyRow> = sqlx::query_as::<_, UsageLatencyRow>(
@@ -385,18 +411,17 @@ pub struct UsageLogRow {
     pub provider_key_label: Option<String>,
     pub request_body: Option<String>,
     pub response_body: Option<String>,
+    pub requested_model: Option<String>,
+    pub route: Option<String>,
+    pub workspace: Option<String>,
 }
 
-pub async fn usage_logs_page(
-    pool: &PgPool,
-    limit: i64,
-    offset: i64,
-) -> Vec<UsageLogRow> {
+pub async fn usage_logs_page(pool: &PgPool, limit: i64, offset: i64) -> Vec<UsageLogRow> {
     sqlx::query_as::<_, UsageLogRow>(
         "SELECT u.id, u.created_at, u.provider_id, u.model_id, u.gateway_key_id, u.endpoint,
                 u.prompt_tokens, u.completion_tokens, u.total_tokens, u.latency_ms, u.ttft_ms,
                 u.status, u.status_code, u.error_message,
-                u.request_body, u.response_body,
+                u.request_body, u.response_body, u.requested_model, u.route, u.workspace,
                 COALESCE(gk.label, '') AS key_label,
                 COALESCE(ak.label, '') AS provider_key_label
          FROM usage u
@@ -407,6 +432,100 @@ pub async fn usage_logs_page(
     )
     .bind(limit)
     .bind(offset)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+}
+
+#[derive(Debug, serde::Serialize, sqlx::FromRow)]
+pub struct DevoraUsageSummary {
+    pub attempts: i64,
+    pub successes: i64,
+    pub failures: i64,
+    pub total_tokens: i64,
+    pub distinct_routes: i64,
+    pub avg_latency_ms: i64,
+    pub avg_ttft_ms: i64,
+}
+
+#[derive(Debug, serde::Serialize, sqlx::FromRow)]
+pub struct DevoraUsageByModel {
+    pub route: String,
+    pub requested_model: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub attempts: i64,
+    pub successes: i64,
+    pub failures: i64,
+    pub total_tokens: i64,
+    pub avg_latency_ms: i64,
+    pub avg_ttft_ms: i64,
+    pub last_seen: String,
+}
+
+#[derive(Debug, serde::Serialize, sqlx::FromRow)]
+pub struct DevoraUsageRecent {
+    pub id: String,
+    pub model_id: String,
+    pub provider_id: String,
+    pub route: String,
+    pub requested_model: String,
+    pub workspace: String,
+    pub status: String,
+    pub status_code: Option<i64>,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub total_tokens: i64,
+    pub latency_ms: i64,
+    pub ttft_ms: Option<i64>,
+    pub error_message: Option<String>,
+    pub created_at: String,
+}
+
+pub async fn devora_usage_summary(pool: &PgPool) -> DevoraUsageSummary {
+    sqlx::query_as::<_, DevoraUsageSummary>(
+        "SELECT COUNT(*)::BIGINT AS attempts,
+                COUNT(*) FILTER (WHERE status != 'error')::BIGINT AS successes,
+                COUNT(*) FILTER (WHERE status = 'error')::BIGINT AS failures,
+                COALESCE(SUM(total_tokens), 0)::BIGINT AS total_tokens,
+                COUNT(DISTINCT route)::BIGINT AS distinct_routes,
+                COALESCE(AVG(latency_ms) FILTER (WHERE status != 'error'), 0)::BIGINT AS avg_latency_ms,
+                COALESCE(AVG(ttft_ms) FILTER (WHERE status != 'error' AND ttft_ms IS NOT NULL), 0)::BIGINT AS avg_ttft_ms
+         FROM usage WHERE workspace = 'devora' AND route IS NOT NULL AND requested_model IS NOT NULL"
+    ).fetch_one(pool).await.unwrap_or(DevoraUsageSummary {
+        attempts: 0, successes: 0, failures: 0, total_tokens: 0, distinct_routes: 0,
+        avg_latency_ms: 0, avg_ttft_ms: 0,
+    })
+}
+
+pub async fn devora_usage_by_model(pool: &PgPool) -> Vec<DevoraUsageByModel> {
+    sqlx::query_as::<_, DevoraUsageByModel>(
+        "SELECT route, requested_model, provider_id, model_id,
+                COUNT(*)::BIGINT AS attempts,
+                COUNT(*) FILTER (WHERE status != 'error')::BIGINT AS successes,
+                COUNT(*) FILTER (WHERE status = 'error')::BIGINT AS failures,
+                COALESCE(SUM(total_tokens), 0)::BIGINT AS total_tokens,
+                COALESCE(AVG(latency_ms) FILTER (WHERE status != 'error'), 0)::BIGINT AS avg_latency_ms,
+                COALESCE(AVG(ttft_ms) FILTER (WHERE status != 'error' AND ttft_ms IS NOT NULL), 0)::BIGINT AS avg_ttft_ms,
+                MAX(created_at) AS last_seen
+         FROM usage WHERE workspace = 'devora' AND route IS NOT NULL AND requested_model IS NOT NULL
+         GROUP BY route, requested_model, provider_id, model_id
+         ORDER BY COALESCE(SUM(total_tokens), 0) DESC, MAX(created_at) DESC",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+}
+
+pub async fn devora_usage_recent(pool: &PgPool, limit: i64) -> Vec<DevoraUsageRecent> {
+    sqlx::query_as::<_, DevoraUsageRecent>(
+        "SELECT id, model_id, provider_id, route, requested_model, workspace, status, status_code,
+                prompt_tokens, completion_tokens, total_tokens, latency_ms, ttft_ms, error_message,
+                created_at
+         FROM usage WHERE workspace = 'devora' AND route IS NOT NULL AND requested_model IS NOT NULL
+         ORDER BY created_at DESC LIMIT $1",
+    )
+    .bind(limit)
     .fetch_all(pool)
     .await
     .unwrap_or_default()
@@ -426,7 +545,7 @@ pub async fn fetch_latest_usage(pool: &PgPool) -> Option<UsageLogRow> {
         "SELECT u.id, u.created_at, u.provider_id, u.model_id, u.gateway_key_id, u.endpoint,
                 u.prompt_tokens, u.completion_tokens, u.total_tokens, u.latency_ms, u.ttft_ms,
                 u.status, u.status_code, u.error_message,
-                u.request_body, u.response_body,
+                u.request_body, u.response_body, u.requested_model, u.route, u.workspace,
                 COALESCE(gk.label, '') AS key_label,
                 COALESCE(ak.label, '') AS provider_key_label
          FROM usage u
@@ -453,7 +572,9 @@ pub async fn fetch_latest_usage(pool: &PgPool) -> Option<UsageLogRow> {
 pub fn usage_row_from_entry(e: &UsageEntry) -> UsageLogRow {
     UsageLogRow {
         id: format!("usage_{}", uuid::Uuid::new_v4().simple()),
-        created_at: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S%.6f %:z").to_string(),
+        created_at: chrono::Utc::now()
+            .format("%Y-%m-%d %H:%M:%S%.6f %:z")
+            .to_string(),
         provider_id: Some(e.provider_id.clone()),
         model_id: Some(e.model_id.clone()),
         gateway_key_id: Some(e.gateway_key_id.clone()),
@@ -470,50 +591,54 @@ pub fn usage_row_from_entry(e: &UsageEntry) -> UsageLogRow {
         provider_key_label: None,
         request_body: None,
         response_body: None,
+        requested_model: e.requested_model.clone(),
+        route: e.route.clone(),
+        workspace: e.workspace.clone(),
     }
 }
 
 /// Check if a model is blocked for a provider.
 pub async fn is_model_blocked(pool: &PgPool, provider_id: &str, model_id: &str) -> bool {
-    let row: Option<(i64,)> = sqlx::query_as(
-        "SELECT 1 FROM blocked_models WHERE provider_id = $1 AND model_id = $2"
-    )
-    .bind(provider_id)
-    .bind(model_id)
-    .fetch_optional(pool)
-    .await
-    .unwrap_or(None);
+    let row: Option<(i64,)> =
+        sqlx::query_as("SELECT 1 FROM blocked_models WHERE provider_id = $1 AND model_id = $2")
+            .bind(provider_id)
+            .bind(model_id)
+            .fetch_optional(pool)
+            .await
+            .unwrap_or(None);
     row.is_some()
 }
 
 /// Check if a model is globally disabled (outer middleware).
 pub async fn is_model_disabled(pool: &PgPool, model_id: &str) -> bool {
-    let row: Option<(String,)> = sqlx::query_as(
-        "SELECT model_id FROM disabled_models WHERE model_id = $1"
-    )
-    .bind(model_id)
-    .fetch_optional(pool)
-    .await
-    .unwrap_or(None);
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT model_id FROM disabled_models WHERE model_id = $1")
+            .bind(model_id)
+            .fetch_optional(pool)
+            .await
+            .unwrap_or(None);
     row.is_some()
 }
 
 /// Block a model for a provider. Returns true if inserted (true if inserted—false when already existed) false=was already blocking
 pub async fn block_model(pool: &PgPool, provider_id: &str, model_id: &str) -> anyhow::Result<bool> {
     let id = format!("{}/{}", provider_id, model_id);
-    let result = sqlx::query(
-        "INSERT INTO blocked_models (id, provider_id, model_id) VALUES ($1, $2, $3)"
-    )
-    .bind(&id)
-    .bind(provider_id)
-    .bind(model_id)
-    .execute(pool)
-    .await?;
+    let result =
+        sqlx::query("INSERT INTO blocked_models (id, provider_id, model_id) VALUES ($1, $2, $3)")
+            .bind(&id)
+            .bind(provider_id)
+            .bind(model_id)
+            .execute(pool)
+            .await?;
     Ok(result.rows_affected() > 0)
 }
 
 /// Unblock a model for a provider.
-pub async fn unblock_model(pool: &PgPool, provider_id: &str, model_id: &str) -> anyhow::Result<bool> {
+pub async fn unblock_model(
+    pool: &PgPool,
+    provider_id: &str,
+    model_id: &str,
+) -> anyhow::Result<bool> {
     let result = sqlx::query("DELETE FROM blocked_models WHERE provider_id = $1 AND model_id = $2")
         .bind(provider_id)
         .bind(model_id)
@@ -548,27 +673,50 @@ pub struct CustomProviderModelRow {
 }
 
 pub async fn list_custom_providers(pool: &PgPool) -> anyhow::Result<Vec<CustomProviderRow>> {
-    Ok(sqlx::query_as::<_, CustomProviderRow>(
-        "SELECT * FROM custom_providers ORDER BY created_at"
-    ).fetch_all(pool).await?)
+    Ok(
+        sqlx::query_as::<_, CustomProviderRow>(
+            "SELECT * FROM custom_providers ORDER BY created_at",
+        )
+        .fetch_all(pool)
+        .await?,
+    )
 }
 
-pub async fn get_custom_provider(pool: &PgPool, id: &str) -> anyhow::Result<Option<CustomProviderRow>> {
-    Ok(sqlx::query_as::<_, CustomProviderRow>(
-        "SELECT * FROM custom_providers WHERE id = $1"
-    ).bind(id).fetch_optional(pool).await?)
+pub async fn get_custom_provider(
+    pool: &PgPool,
+    id: &str,
+) -> anyhow::Result<Option<CustomProviderRow>> {
+    Ok(
+        sqlx::query_as::<_, CustomProviderRow>("SELECT * FROM custom_providers WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?,
+    )
 }
 
-pub async fn list_custom_provider_models(pool: &PgPool, provider_id: &str) -> anyhow::Result<Vec<CustomProviderModelRow>> {
+pub async fn list_custom_provider_models(
+    pool: &PgPool,
+    provider_id: &str,
+) -> anyhow::Result<Vec<CustomProviderModelRow>> {
     Ok(sqlx::query_as::<_, CustomProviderModelRow>(
-        "SELECT * FROM custom_provider_models WHERE provider_id = $1 ORDER BY model_id"
-    ).bind(provider_id).fetch_all(pool).await?)
+        "SELECT * FROM custom_provider_models WHERE provider_id = $1 ORDER BY model_id",
+    )
+    .bind(provider_id)
+    .fetch_all(pool)
+    .await?)
 }
 
 pub async fn create_custom_provider(
-    pool: &PgPool, id: &str, name: &str, prefix: &str,
-    base_url: &str, validate_url: &str, color: &str,
-    timeout: i64, fc_timeout: i64, stall_timeout: i64,
+    pool: &PgPool,
+    id: &str,
+    name: &str,
+    prefix: &str,
+    base_url: &str,
+    validate_url: &str,
+    color: &str,
+    timeout: i64,
+    fc_timeout: i64,
+    stall_timeout: i64,
 ) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO custom_providers (id, name, prefix, base_url, validate_url, color, timeout_secs, first_chunk_timeout_secs, stall_timeout_secs) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
@@ -579,16 +727,32 @@ pub async fn create_custom_provider(
 
 pub async fn delete_custom_provider(pool: &PgPool, id: &str) -> anyhow::Result<bool> {
     // Root provider row
-    let r = sqlx::query("DELETE FROM custom_providers WHERE id = $1").bind(id).execute(pool).await?;
+    let r = sqlx::query("DELETE FROM custom_providers WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
     if r.rows_affected() > 0 {
         // Cascade — API keys, model definitions are orphaned otherwise
-        let _ = sqlx::query("DELETE FROM api_keys WHERE provider_id = $1").bind(id).execute(pool).await;
-        let _ = sqlx::query("DELETE FROM custom_provider_models WHERE provider_id = $1").bind(id).execute(pool).await;
+        let _ = sqlx::query("DELETE FROM api_keys WHERE provider_id = $1")
+            .bind(id)
+            .execute(pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM custom_provider_models WHERE provider_id = $1")
+            .bind(id)
+            .execute(pool)
+            .await;
     }
     Ok(r.rows_affected() > 0)
 }
 
-pub async fn add_custom_provider_model(pool: &PgPool, provider_id: &str, model_id: &str, ctx: i64, vision: i64, tools: i64) -> anyhow::Result<()> {
+pub async fn add_custom_provider_model(
+    pool: &PgPool,
+    provider_id: &str,
+    model_id: &str,
+    ctx: i64,
+    vision: i64,
+    tools: i64,
+) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO custom_provider_models (provider_id, model_id, ctx, vision, tools) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (provider_id, model_id) DO UPDATE SET ctx = EXCLUDED.ctx, vision = EXCLUDED.vision, tools = EXCLUDED.tools"
     ).bind(provider_id).bind(model_id).bind(ctx).bind(vision).bind(tools)
@@ -596,10 +760,17 @@ pub async fn add_custom_provider_model(pool: &PgPool, provider_id: &str, model_i
     Ok(())
 }
 
-pub async fn remove_custom_provider_model(pool: &PgPool, provider_id: &str, model_id: &str) -> anyhow::Result<bool> {
-    let r = sqlx::query(
-        "DELETE FROM custom_provider_models WHERE provider_id = $1 AND model_id = $2"
-    ).bind(provider_id).bind(model_id).execute(pool).await?;
+pub async fn remove_custom_provider_model(
+    pool: &PgPool,
+    provider_id: &str,
+    model_id: &str,
+) -> anyhow::Result<bool> {
+    let r =
+        sqlx::query("DELETE FROM custom_provider_models WHERE provider_id = $1 AND model_id = $2")
+            .bind(provider_id)
+            .bind(model_id)
+            .execute(pool)
+            .await?;
     Ok(r.rows_affected() > 0)
 }
 
@@ -619,7 +790,7 @@ pub struct CustomModelRow {
 
 pub async fn list_custom_models(pool: &PgPool, provider_id: &str) -> Vec<CustomModelRow> {
     sqlx::query_as::<_, CustomModelRow>(
-        "SELECT * FROM custom_models WHERE provider_id = $1 ORDER BY model_id"
+        "SELECT * FROM custom_models WHERE provider_id = $1 ORDER BY model_id",
     )
     .bind(provider_id)
     .fetch_all(pool)
@@ -652,14 +823,16 @@ pub async fn add_custom_model(
     Ok(r.rows_affected() > 0)
 }
 
-pub async fn remove_custom_model(pool: &PgPool, provider_id: &str, model_id: &str) -> anyhow::Result<bool> {
-    let r = sqlx::query(
-        "DELETE FROM custom_models WHERE provider_id = $1 AND model_id = $2"
-    )
-    .bind(provider_id)
-    .bind(model_id)
-    .execute(pool)
-    .await?;
+pub async fn remove_custom_model(
+    pool: &PgPool,
+    provider_id: &str,
+    model_id: &str,
+) -> anyhow::Result<bool> {
+    let r = sqlx::query("DELETE FROM custom_models WHERE provider_id = $1 AND model_id = $2")
+        .bind(provider_id)
+        .bind(model_id)
+        .execute(pool)
+        .await?;
     Ok(r.rows_affected() > 0)
 }
 
@@ -687,8 +860,10 @@ pub async fn list_unsloth_models(pool: &PgPool) -> anyhow::Result<Vec<UnslothMod
             supports_vision,
             is_active,
             created_at, updated_at
-            FROM unsloth_models ORDER BY created_at DESC"#
-    ).fetch_all(pool).await?;
+            FROM unsloth_models ORDER BY created_at DESC"#,
+    )
+    .fetch_all(pool)
+    .await?;
     Ok(rows)
 }
 
@@ -702,52 +877,77 @@ pub async fn get_unsloth_model(pool: &PgPool, id: &str) -> anyhow::Result<Option
             FROM unsloth_models WHERE id = $1"#,
     )
     .bind(id)
-    .fetch_optional(pool).await?;
+    .fetch_optional(pool)
+    .await?;
     Ok(row)
 }
 
 pub async fn create_unsloth_model(
     pool: &PgPool,
-    id: &str, label: &str, base_url: &str, api_key: &str,
-    upstream_model: &str, context_length: i64,
-    supports_tools: bool, supports_vision: bool,
+    id: &str,
+    label: &str,
+    base_url: &str,
+    api_key: &str,
+    upstream_model: &str,
+    context_length: i64,
+    supports_tools: bool,
+    supports_vision: bool,
 ) -> anyhow::Result<()> {
     sqlx::query(
         r#"INSERT INTO unsloth_models (id, label, base_url, api_key, upstream_model,
             context_length, supports_tools, supports_vision, is_active)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1)"#
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1)"#,
     )
-    .bind(id).bind(label).bind(base_url).bind(api_key)
-    .bind(upstream_model).bind(context_length)
-    .bind(supports_tools).bind(supports_vision)
-    .execute(pool).await?;
+    .bind(id)
+    .bind(label)
+    .bind(base_url)
+    .bind(api_key)
+    .bind(upstream_model)
+    .bind(context_length)
+    .bind(supports_tools)
+    .bind(supports_vision)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
 pub async fn update_unsloth_model(
     pool: &PgPool,
-    id: &str, label: &str, base_url: &str, api_key: &str,
-    upstream_model: &str, context_length: i64,
-    supports_tools: bool, supports_vision: bool, is_active: bool,
+    id: &str,
+    label: &str,
+    base_url: &str,
+    api_key: &str,
+    upstream_model: &str,
+    context_length: i64,
+    supports_tools: bool,
+    supports_vision: bool,
+    is_active: bool,
 ) -> anyhow::Result<bool> {
     let r = sqlx::query(
         r#"UPDATE unsloth_models SET
             label = $2, base_url = $3, api_key = $4, upstream_model = $5,
             context_length = $6, supports_tools = $7, supports_vision = $8,
             is_active = $9, updated_at = NOW()
-            WHERE id = $1"#
+            WHERE id = $1"#,
     )
-    .bind(id).bind(label).bind(base_url).bind(api_key)
-    .bind(upstream_model).bind(context_length)
-    .bind(supports_tools).bind(supports_vision)
+    .bind(id)
+    .bind(label)
+    .bind(base_url)
+    .bind(api_key)
+    .bind(upstream_model)
+    .bind(context_length)
+    .bind(supports_tools)
+    .bind(supports_vision)
     .bind(is_active)
-    .execute(pool).await?;
+    .execute(pool)
+    .await?;
     Ok(r.rows_affected() > 0)
 }
 
 pub async fn delete_unsloth_model(pool: &PgPool, id: &str) -> anyhow::Result<bool> {
     let r = sqlx::query("DELETE FROM unsloth_models WHERE id = $1")
         .bind(id)
-        .execute(pool).await?;
+        .execute(pool)
+        .await?;
     Ok(r.rows_affected() > 0)
 }

@@ -1,13 +1,15 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::Json;
 use axum::response::IntoResponse;
+use axum::Json;
 
 use crate::error::GatewayError;
 use crate::middleware::auth::GatewayKeyInfo;
 use crate::providers::manager::ProviderManager;
-use crate::services::usage_tracking::{CanonicalUsage, record_error, record_success};
+use crate::services::usage_tracking::{
+    record_error, record_success, CanonicalUsage, UsageAttribution,
+};
 use crate::state::AppState;
 use crate::types::chat::ChatCompletionRequest;
 
@@ -16,11 +18,16 @@ struct ComboConfig {
     strategy: String,
     #[allow(dead_code)]
     min_context: i64,
+    /// Identity mask for node routes. `None` for plain combos => unchanged behaviour.
+    mask: Option<crate::api::chat::node_mask::MaskProfile>,
+    route: String,
+    workspace: Option<String>,
 }
 
 async fn fetch_combo(db: &sqlx::PgPool, combo_name: &str) -> Result<ComboConfig, GatewayError> {
-    let row = sqlx::query_as::<_, (String, String, bool, i64)>(
-        "SELECT tiers, strategy, is_active, min_context FROM combos WHERE name = $1 OR id = $2"
+    let row = sqlx::query_as::<_, (String, String, bool, i64, Option<String>, Option<String>, Option<String>, Option<String>, bool, String, Option<String>)>(
+        "SELECT tiers, strategy, is_active, min_context, alias, identity_name, system_prompt, identity_map, sanitize_errors, name, workspace \
+         FROM combos WHERE name = $1 OR id = $2"
     )
     .bind(combo_name)
     .bind(combo_name)
@@ -32,24 +39,53 @@ async fn fetch_combo(db: &sqlx::PgPool, combo_name: &str) -> Result<ComboConfig,
         model: combo_name.to_string(),
     })?;
 
-    let (tiers_str, strategy, is_active, min_context) = row;
+    let (
+        tiers_str,
+        strategy,
+        is_active,
+        min_context,
+        alias,
+        identity_name,
+        system_prompt,
+        identity_map,
+        sanitize_errors,
+        actual_name,
+        workspace,
+    ) = row;
+    // Only node aliases (alias set) can be masked; plain combos leave it `None`.
+    let mask = if is_active {
+        crate::api::chat::node_mask::MaskProfile::from_row(
+            alias.as_deref(),
+            identity_name.as_deref(),
+            system_prompt.as_deref(),
+            identity_map.as_deref(),
+            sanitize_errors,
+        )
+    } else {
+        None
+    };
     tracing::info!(
         "COMBO FETCH: name={} strategy={} is_active={} min_context={}",
-        combo_name, strategy, is_active, min_context
+        combo_name,
+        strategy,
+        is_active,
+        min_context
     );
     if !is_active {
-        tracing::warn!("COMBO FETCH: combo is_active=false, rejecting: {}", combo_name);
+        tracing::warn!(
+            "COMBO FETCH: combo is_active=false, rejecting: {}",
+            combo_name
+        );
         return Err(GatewayError::ModelNotFound {
             provider: "combo".to_string(),
             model: combo_name.to_string(),
         });
     }
 
-    let tiers: Vec<String> = serde_json::from_str(&tiers_str)
-        .map_err(|e| {
-            tracing::error!("COMBO FETCH: invalid tiers JSON: {} err={}", tiers_str, e);
-            GatewayError::Internal("Invalid combo tiers".into())
-        })?;
+    let tiers: Vec<String> = serde_json::from_str(&tiers_str).map_err(|e| {
+        tracing::error!("COMBO FETCH: invalid tiers JSON: {} err={}", tiers_str, e);
+        GatewayError::Internal("Invalid combo tiers".into())
+    })?;
 
     tracing::info!("COMBO FETCH: {} tiers resolved: {:?}", combo_name, tiers);
 
@@ -57,7 +93,14 @@ async fn fetch_combo(db: &sqlx::PgPool, combo_name: &str) -> Result<ComboConfig,
         return Err(GatewayError::Internal("Combo has no tiers".into()));
     }
 
-    Ok(ComboConfig { tiers, strategy, min_context })
+    Ok(ComboConfig {
+        tiers,
+        strategy,
+        min_context,
+        mask,
+        route: actual_name,
+        workspace,
+    })
 }
 
 // ── Token estimation ──
@@ -89,7 +132,7 @@ pub(crate) async fn get_tier_ctx(pm: &ProviderManager, tier_model: &str) -> Opti
         .iter()
         .find(|m| m.id == tier_model)
         .and_then(|m| m.context_length)
-        // If model not found in registry, return None — caller treats as "unknown ctx, don't skip"
+    // If model not found in registry, return None — caller treats as "unknown ctx, don't skip"
 }
 
 /// Get the combo's virtual context_length based on strategy.
@@ -205,9 +248,20 @@ pub(crate) async fn handle_combo_request(
     start: Instant,
 ) -> Result<axum::response::Response, GatewayError> {
     let cfg = fetch_combo(&state.db, &combo_name).await?;
+    let attribution = Some(UsageAttribution {
+        requested_model: request.model.clone(),
+        route: cfg.route.clone(),
+        workspace: cfg.workspace.clone(),
+    });
 
     // Resolve all tiers under read lock, clone Arc, release lock before any HTTP call
-    let tier_providers: Vec<(usize, String, String, String, Arc<dyn crate::providers::traits::Provider>)> = {
+    let tier_providers: Vec<(
+        usize,
+        String,
+        String,
+        String,
+        Arc<dyn crate::providers::traits::Provider>,
+    )> = {
         let pm = state.provider_manager.read().await;
         let estimated = if cfg.strategy == "balanced" {
             estimate_input_tokens(&request)
@@ -218,7 +272,11 @@ pub(crate) async fn handle_combo_request(
 
         tracing::info!(
             "COMBO: name={} strategy={} tiers={:?} estimated_tokens={} order={:?}",
-            combo_name, cfg.strategy, cfg.tiers, estimated, tier_order
+            combo_name,
+            cfg.strategy,
+            cfg.tiers,
+            estimated,
+            tier_order
         );
 
         let mut resolved = Vec::new();
@@ -231,7 +289,10 @@ pub(crate) async fn handle_combo_request(
             let provider_id = match pm.resolve_provider_id(raw_prefix) {
                 Some(id) => id,
                 None => {
-                    tracing::warn!("COMBO: resolve_provider_id failed for raw_prefix={:?}", raw_prefix);
+                    tracing::warn!(
+                        "COMBO: resolve_provider_id failed for raw_prefix={:?}",
+                        raw_prefix
+                    );
                     continue;
                 }
             };
@@ -242,7 +303,13 @@ pub(crate) async fn handle_combo_request(
                     continue;
                 }
             };
-            resolved.push((idx, tier_model.clone(), model_name.to_string(), provider_id.clone(), provider));
+            resolved.push((
+                idx,
+                tier_model.clone(),
+                model_name.to_string(),
+                provider_id.clone(),
+                provider,
+            ));
         }
         resolved
     }; // read lock released here
@@ -251,6 +318,11 @@ pub(crate) async fn handle_combo_request(
     for (idx, tier_model, model_name, provider_id, provider) in tier_providers {
         let mut tier_req = request.clone();
         tier_req.model = model_name.clone();
+        // Identity masking is node-route only; `cfg.mask` is None for plain combos.
+        if let Some(mask) = &cfg.mask {
+            mask.apply_request(&mut tier_req);
+            tier_req.mask = Some(mask.clone());
+        }
 
         tracing::info!("COMBO: sending to provider model={}", tier_req.model);
 
@@ -274,11 +346,23 @@ pub(crate) async fn handle_combo_request(
                     "/v1/chat/completions",
                     usage,
                     None,
-                ).await;
-                return Ok(Json(result.response).into_response());
+                    attribution.as_ref(),
+                )
+                .await;
+                let mut response = result.response;
+                if let Some(mask) = &cfg.mask {
+                    mask.apply_response(&mut response);
+                }
+                return Ok(Json(response).into_response());
             }
             Err(e) => {
-                tracing::warn!("COMBO: tier[{}] FAILED provider={} model={} error={}", idx, provider_id, model_name, e);
+                tracing::warn!(
+                    "COMBO: tier[{}] FAILED provider={} model={} error={}",
+                    idx,
+                    provider_id,
+                    model_name,
+                    e
+                );
                 let status = e.http_status().unwrap_or(502);
                 record_error(
                     &state.usage_tracker,
@@ -290,7 +374,9 @@ pub(crate) async fn handle_combo_request(
                     "/v1/chat/completions",
                     status as i64,
                     &e.to_string(),
-                ).await;
+                    attribution.as_ref(),
+                )
+                .await;
                 last_error = Some(e);
             }
         }
@@ -313,9 +399,20 @@ pub(crate) async fn handle_combo_request_stream(
     start: Instant,
 ) -> Result<axum::response::Response, GatewayError> {
     let cfg = fetch_combo(&state.db, &combo_name).await?;
+    let attribution = Some(UsageAttribution {
+        requested_model: request.model.clone(),
+        route: cfg.route.clone(),
+        workspace: cfg.workspace.clone(),
+    });
 
     // Resolve all tiers under read lock, clone Arc, release lock before any HTTP call
-    let tier_providers: Vec<(usize, String, String, String, Arc<dyn crate::providers::traits::Provider>)> = {
+    let tier_providers: Vec<(
+        usize,
+        String,
+        String,
+        String,
+        Arc<dyn crate::providers::traits::Provider>,
+    )> = {
         let pm = state.provider_manager.read().await;
         let estimated = if cfg.strategy == "balanced" {
             estimate_input_tokens(&request)
@@ -326,7 +423,11 @@ pub(crate) async fn handle_combo_request_stream(
 
         tracing::info!(
             "COMBO STREAM: name={} strategy={} tiers={:?} estimated_tokens={} order={:?}",
-            combo_name, cfg.strategy, cfg.tiers, estimated, tier_order
+            combo_name,
+            cfg.strategy,
+            cfg.tiers,
+            estimated,
+            tier_order
         );
 
         let mut resolved = Vec::new();
@@ -344,16 +445,55 @@ pub(crate) async fn handle_combo_request_stream(
                 Some(p) => p,
                 None => continue,
             };
-            resolved.push((idx, tier_model.clone(), model_name.to_string(), provider_id.clone(), provider));
+            resolved.push((
+                idx,
+                tier_model.clone(),
+                model_name.to_string(),
+                provider_id.clone(),
+                provider,
+            ));
         }
         resolved
     }; // read lock released here
+
+    // Devora node routes stream LIVE: SSE headers + keep-alive start
+    // immediately, and a tier is committed only once it yields a first data
+    // chunk, so a walking failover never looks like a dead connection to the
+    // client (Bun's fetch otherwise gives up after ~300s without headers).
+    // Plain combos keep the answer-only-when-proven contract unchanged.
+    if cfg.mask.is_some() {
+        let live_tiers: Vec<crate::api::chat::combo_live::LiveTier> = tier_providers
+            .into_iter()
+            .map(|(idx, tier_model, model_name, provider_id, provider)| {
+                crate::api::chat::combo_live::LiveTier {
+                    idx,
+                    tier_model,
+                    model_name,
+                    provider_id,
+                    provider,
+                }
+            })
+            .collect();
+        return crate::api::chat::combo_live::live_combo_stream(
+            state.clone(),
+            gw_key,
+            request,
+            live_tiers,
+            cfg.mask,
+            attribution,
+            start,
+        );
+    }
 
     let mut last_error = None;
     for (idx, tier_model, model_name, provider_id, provider) in tier_providers {
         let mut tier_req = request.clone();
         tier_req.model = model_name.clone();
         tier_req.stream = Some(true);
+        if let Some(mask) = &cfg.mask {
+            mask.apply_request(&mut tier_req);
+            tier_req.mask = Some(mask.clone());
+        }
         if tier_req.stream_options.is_none() {
             tier_req.stream_options = Some(serde_json::json!({"include_usage": true}));
         }
@@ -361,13 +501,27 @@ pub(crate) async fn handle_combo_request_stream(
         // provider_id goes in the provider_id slot (usage attribution); the full
         // tier id ("bjt/model") is the model column.
         match crate::api::chat::streaming::handle_streaming(
-            &state, &gw_key, provider.as_ref(), provider_id.as_str(), tier_model.as_str(), &tier_req, start,
-        ).await {
+            &state,
+            &gw_key,
+            provider.as_ref(),
+            provider_id.as_str(),
+            tier_model.as_str(),
+            &tier_req,
+            start,
+            attribution.clone(),
+        )
+        .await
+        {
             Ok(resp) => {
                 return Ok(resp);
             }
             Err(e) => {
-                tracing::warn!("COMBO STREAM: tier[{}] FAILED model={} error={}", idx, model_name, e);
+                tracing::warn!(
+                    "COMBO STREAM: tier[{}] FAILED model={} error={}",
+                    idx,
+                    model_name,
+                    e
+                );
                 last_error = Some(e);
             }
         }
@@ -451,7 +605,11 @@ mod tests {
 
         // 256K cannot hold a 300K prompt: it must be dropped entirely, so an
         // error on T1 falls through to T2 — never to the 256K tier.
-        assert_eq!(order, vec![0, 1], "expected only the two 1M tiers, DB order");
+        assert_eq!(
+            order,
+            vec![0, 1],
+            "expected only the two 1M tiers, DB order"
+        );
         assert!(!order.contains(&2), "256K tier must be ineligible at 300K");
 
         // Both 1M tiers are the tightest fit, so they keep DB order.

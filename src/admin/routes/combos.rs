@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     Json,
 };
 use serde::{Deserialize, Serialize};
@@ -12,8 +12,24 @@ use crate::state::AppState;
 #[derive(Deserialize)]
 pub struct CreateComboRequest {
     pub name: String,
-    pub strategy: Option<String>, // "fallback" | "round_robin"
-    pub tiers: Vec<String>,      // ["sop/deepseek-v4-pro", "verb/deepseek-v4-flash-0731"]
+    pub strategy: Option<String>, // "fallback" | "round_robin" | "balanced"
+    pub tiers: Vec<String>,       // ["sop/deepseek-v4-pro", "verb/deepseek-v4-flash-0731"]
+    /// Segment the combo belongs to. Defaults to "main"; the Devora workspace
+    /// page creates combos with workspace = "devora".
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// Optional namespace: when set, the combo is exposed as `<node>/<alias>`
+    /// instead of only `combo/<name>`. The same alias may exist on many nodes.
+    #[serde(default)]
+    pub node: Option<String>,
+    #[serde(default)]
+    pub alias: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ListCombosQuery {
+    pub workspace: Option<String>,
+    pub node: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -25,6 +41,10 @@ pub struct ComboResponse {
     /// `is_active` is a BOOLEAN column in Postgres.
     pub is_active: bool,
     pub min_context: i64,
+    pub workspace: String,
+    /// Namespace + exposed name (`<node>/<alias>`); both NULL for plain combos.
+    pub node: Option<String>,
+    pub alias: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -32,24 +52,125 @@ pub struct ComboResponse {
 /// List all combos
 pub async fn api_list_combos(
     State(state): State<Arc<AppState>>,
+    Query(q): Query<ListCombosQuery>,
 ) -> Json<Vec<ComboResponse>> {
-    let rows = sqlx::query_as::<_, (String, String, String, String, bool, i64, String, String)>(
-        "SELECT id, name, strategy, tiers, is_active, min_context, created_at, updated_at FROM combos ORDER BY created_at DESC"
+    let workspace = q.workspace.unwrap_or_else(|| "main".to_string());
+    let rows = sqlx::query_as::<
+        _,
+        (String, String, String, String, bool, i64, String, String, String, Option<String>, Option<String>),
+    >(
+        "SELECT id, name, strategy, tiers, is_active, min_context, created_at, updated_at, workspace, node, alias \
+         FROM combos WHERE workspace = $1 AND ($2::text IS NULL OR node = $2) ORDER BY node NULLS FIRST, created_at DESC"
     )
+    .bind(&workspace)
+    .bind(&q.node)
     .fetch_all(&state.db)
     .await
     .unwrap_or_default()
     .into_iter()
-    .map(|(id, name, strategy, tiers_str, active, min_ctx, created, updated)| {
+    .map(|(id, name, strategy, tiers_str, active, min_ctx, created, updated, ws, node, alias)| {
         let tiers: Vec<String> = serde_json::from_str(&tiers_str).unwrap_or_default();
         ComboResponse {
             id, name, strategy, tiers,
             is_active: active, min_context: min_ctx,
+            workspace: ws, node, alias,
             created_at: created, updated_at: updated,
         }
     })
     .collect();
     Json(rows)
+}
+
+#[derive(Deserialize)]
+pub struct WorkspaceNodeRequest {
+    pub workspace: Option<String>,
+    pub node: String,
+}
+
+/// List explicit nodes plus nodes inferred from existing combos.
+pub async fn api_list_nodes(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ListCombosQuery>,
+) -> Json<Vec<serde_json::Value>> {
+    let workspace = q.workspace.unwrap_or_else(|| "devora".to_string());
+    let rows: Vec<(String, i64, String)> = sqlx::query_as(
+        "SELECT n.node, COUNT(c.id)::BIGINT AS route_count, n.created_at \
+         FROM workspace_nodes n LEFT JOIN combos c ON c.workspace = n.workspace AND c.node = n.node \
+         WHERE n.workspace = $1 GROUP BY n.node, n.created_at \
+         UNION ALL \
+         SELECT c.node, COUNT(c.id)::BIGINT AS route_count, MIN(c.created_at) AS created_at \
+         FROM combos c WHERE c.workspace = $1 AND c.node IS NOT NULL \
+         AND NOT EXISTS (SELECT 1 FROM workspace_nodes n WHERE n.workspace = c.workspace AND n.node = c.node) \
+         GROUP BY c.node ORDER BY 1"
+    )
+    .bind(&workspace)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    Json(rows.into_iter().map(|(node, route_count, created_at)| {
+        serde_json::json!({"node": node, "route_count": route_count, "created_at": created_at})
+    }).collect())
+}
+
+/// Explicitly create a node, including empty nodes with no combos yet.
+pub async fn api_create_node(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<WorkspaceNodeRequest>,
+) -> Json<serde_json::Value> {
+    let workspace = req.workspace.unwrap_or_else(|| "devora".to_string());
+    let node = req.node.trim().to_string();
+    if node.is_empty()
+        || !node
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Json(
+            serde_json::json!({"ok": false, "error": "node must use lowercase letters, numbers, and hyphens"}),
+        );
+    }
+    match sqlx::query(
+        "INSERT INTO workspace_nodes (workspace, node) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(&workspace)
+    .bind(&node)
+    .execute(&state.db)
+    .await
+    {
+        Ok(_) => Json(serde_json::json!({"ok": true, "workspace": workspace, "node": node})),
+        Err(e) => Json(serde_json::json!({"ok": false, "error": e.to_string()})),
+    }
+}
+
+/// Delete a node only when it has no combo routes attached.
+pub async fn api_delete_node(
+    State(state): State<Arc<AppState>>,
+    Path(node): Path<String>,
+    Query(q): Query<ListCombosQuery>,
+) -> Json<serde_json::Value> {
+    let workspace = q.workspace.unwrap_or_else(|| "devora".to_string());
+    let attached: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT FROM combos WHERE workspace = $1 AND node = $2",
+    )
+    .bind(&workspace)
+    .bind(&node)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(0);
+    if attached > 0 {
+        return Json(
+            serde_json::json!({"ok": false, "error": format!("node has {attached} route(s); delete or move them first")}),
+        );
+    }
+    match sqlx::query("DELETE FROM workspace_nodes WHERE workspace = $1 AND node = $2")
+        .bind(&workspace)
+        .bind(&node)
+        .execute(&state.db)
+        .await
+    {
+        Ok(r) if r.rows_affected() > 0 => Json(serde_json::json!({"ok": true})),
+        Ok(_) => Json(serde_json::json!({"ok": false, "error": "node not found"})),
+        Err(e) => Json(serde_json::json!({"ok": false, "error": e.to_string()})),
+    }
 }
 
 /// Create combo
@@ -60,6 +181,33 @@ pub async fn api_create_combo(
     let id = format!("combo_{}", &Uuid::new_v4().to_string()[..8]);
     let tiers_json = serde_json::to_string(&req.tiers).unwrap_or_else(|_| "[]".into());
     let strategy = req.strategy.unwrap_or_else(|| "fallback".into());
+    let workspace = req.workspace.clone().unwrap_or_else(|| "main".into());
+
+    // Node namespaces: `<node>/<alias>` is the exposed model id. `name` must stay
+    // globally unique because `combo/<name>` still resolves, so node combos get an
+    // auto name (`node--alias`) while the alias is free to repeat across nodes.
+    let node = req
+        .node
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let alias = req
+        .alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if node.is_some() && alias.is_none() {
+        return Json(serde_json::json!({
+            "ok": false,
+            "error": "alias is required when node is set"
+        }));
+    }
+    let name = match (&node, &alias) {
+        (Some(n), Some(a)) => format!("{n}--{a}"),
+        _ => req.name.clone(),
+    };
 
     // Calculate min_context from all tier models
     let pm = state.provider_manager.read().await;
@@ -73,26 +221,42 @@ pub async fn api_create_combo(
         }
     }
     drop(pm);
-    if min_ctx == i64::MAX { min_ctx = 0; }
+    if min_ctx == i64::MAX {
+        min_ctx = 0;
+    }
 
     let result = sqlx::query(
-        "INSERT INTO combos (id, name, strategy, tiers, min_context) VALUES ($1, $2, $3, $4, $5)"
+        "INSERT INTO combos (id, name, strategy, tiers, min_context, workspace, node, alias) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(&id)
-    .bind(&req.name)
+    .bind(&name)
     .bind(&strategy)
     .bind(&tiers_json)
     .bind(min_ctx)
+    .bind(&workspace)
+    .bind(&node)
+    .bind(&alias)
     .execute(&state.db)
     .await;
 
     match result {
-        Ok(_) => Json(serde_json::json!({"ok": true, "id": id, "name": req.name, "min_context": min_ctx})),
+        Ok(_) => Json(serde_json::json!({
+            "ok": true, "id": id, "name": name, "min_context": min_ctx,
+            "workspace": workspace, "node": node, "alias": alias
+        })),
         Err(e) => {
-            let msg = if e.to_string().contains("UNIQUE") {
-                format!("Combo '{}' already exists", req.name)
+            let err = e.to_string();
+            let msg = if err.contains("uq_combos_node_alias") {
+                format!(
+                    "'{}/{}' already exists on this node",
+                    node.as_deref().unwrap_or(""),
+                    alias.as_deref().unwrap_or("")
+                )
+            } else if err.contains("UNIQUE") {
+                format!("Combo '{}' already exists", name)
             } else {
-                format!("Failed: {}", e)
+                format!("Failed: {}", err)
             };
             Json(serde_json::json!({"ok": false, "error": msg}))
         }
@@ -107,6 +271,28 @@ pub async fn api_update_combo(
 ) -> Json<serde_json::Value> {
     let tiers_json = serde_json::to_string(&req.tiers).unwrap_or_else(|_| "[]".into());
     let strategy = req.strategy.unwrap_or_else(|| "fallback".into());
+    let workspace = req.workspace.clone().unwrap_or_else(|| "main".into());
+    let node = req
+        .node
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let alias = req
+        .alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if node.is_some() && alias.is_none() {
+        return Json(
+            serde_json::json!({"ok": false, "error": "alias is required when node is set"}),
+        );
+    }
+    let name = match (&node, &alias) {
+        (Some(n), Some(a)) => format!("{n}--{a}"),
+        _ => req.name.clone(),
+    };
 
     let pm = state.provider_manager.read().await;
     let mut min_ctx = i64::MAX;
@@ -119,21 +305,28 @@ pub async fn api_update_combo(
         }
     }
     drop(pm);
-    if min_ctx == i64::MAX { min_ctx = 0; }
+    if min_ctx == i64::MAX {
+        min_ctx = 0;
+    }
 
     let result = sqlx::query(
-        "UPDATE combos SET name = $1, strategy = $2, tiers = $3, min_context = $4, updated_at = NOW() WHERE id = $5"
+        "UPDATE combos SET name = $1, strategy = $2, tiers = $3, min_context = $4, workspace = $5, node = $6, alias = $7, updated_at = NOW() WHERE id = $8"
     )
-    .bind(&req.name)
+    .bind(&name)
     .bind(&strategy)
     .bind(&tiers_json)
     .bind(min_ctx)
+    .bind(&workspace)
+    .bind(&node)
+    .bind(&alias)
     .bind(&id)
     .execute(&state.db)
     .await;
 
     match result {
-        Ok(_) => Json(serde_json::json!({"ok": true, "id": id, "name": req.name, "min_context": min_ctx})),
+        Ok(_) => Json(
+            serde_json::json!({"ok": true, "id": id, "name": name, "min_context": min_ctx, "workspace": workspace, "node": node, "alias": alias}),
+        ),
         Err(e) => Json(serde_json::json!({"ok": false, "error": e.to_string()})),
     }
 }

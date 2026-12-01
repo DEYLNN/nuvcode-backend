@@ -2,8 +2,8 @@
 // Port of 9router open-sse/rtk/ponytail.js + ponytailPrompt.js
 // Appends to existing system message (same pattern as caveman)
 
-use sqlx::PgPool;
 use crate::types::chat::Message;
+use sqlx::PgPool;
 
 fn build_prompt(level: &str) -> String {
     let persona = "You are a lazy senior developer. Lazy means efficient, not careless. The best code is the code never written.";
@@ -11,7 +11,8 @@ fn build_prompt(level: &str) -> String {
     let rules = "No unrequested abstractions (no interface with one implementation, no factory for one product, no config for a value that never changes). No boilerplate or scaffolding 'for later'. Deletion over addition. Boring over clever. Fewest files possible; shortest working diff wins. Two stdlib options the same size: take the edge-case-correct one. Mark deliberate simplifications with a 'ponytail:' comment naming the ceiling and upgrade path.";
     let output = "Code first. Then at most three short lines: what was skipped, when to add it. No essays or design notes. Pattern: [code] -> skipped: [X], add when [Y].";
     let not_lazy = "Never simplify away: input validation at trust boundaries, error handling that prevents data loss, security, accessibility, anything explicitly requested. Non-trivial logic leaves ONE runnable check behind (an assert-based self-check or one small test file; no frameworks). Trivial one-liners need no test.";
-    let persistence = "ACTIVE EVERY RESPONSE. No drift back to over-building. Still active if unsure.";
+    let persistence =
+        "ACTIVE EVERY RESPONSE. No drift back to over-building. Still active if unsure.";
 
     let mode_desc = match level {
         "lite" => "Lite: build what's asked, but name the lazier alternative in one line. User picks.",
@@ -19,16 +20,29 @@ fn build_prompt(level: &str) -> String {
         _ => "Full: the ladder enforced. Stdlib and native first. Shortest diff, shortest explanation.",
     };
 
-    format!("{} {} {} {} {} {} {}", persona, mode_desc, ladder, rules, output, not_lazy, persistence)
+    format!(
+        "{} {} {} {} {} {} {}",
+        persona, mode_desc, ladder, rules, output, not_lazy, persistence
+    )
 }
 
 pub async fn inject(db: &PgPool, messages: &mut Vec<Message>) {
-    let level: String = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'ponytail_enabled'")
-        .fetch_one(db)
-        .await
-        .unwrap_or_else(|_| "off".to_string());
+    let level: String =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key = 'ponytail_enabled'")
+            .fetch_one(db)
+            .await
+            .unwrap_or_else(|_| "off".to_string());
 
-    if level == "off" { return; }
+    // Treat any explicit falsy value as disabled. Previously only "off" was
+    // recognised, so a stored "false" fell through to the default level and
+    // silently injected the strongest prompt.
+    let level = level.trim().to_ascii_lowercase();
+    if matches!(
+        level.as_str(),
+        "off" | "false" | "0" | "no" | "disabled" | ""
+    ) {
+        return;
+    }
 
     let prompt = build_prompt(&level);
 
@@ -42,12 +56,15 @@ pub async fn inject(db: &PgPool, messages: &mut Vec<Message>) {
     }
 
     // Fallback: no system message found, insert new
-    messages.insert(0, Message {
-        role: "system".to_string(),
-        content: Some(prompt),
-        tool_calls: None,
-        tool_call_id: None,
-        name: None,
-        reasoning_content: None,
-    });
+    messages.insert(
+        0,
+        Message {
+            role: "system".to_string(),
+            content: Some(prompt),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+        },
+    );
 }

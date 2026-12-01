@@ -25,6 +25,7 @@ pub(crate) async fn handle_streaming(
     model: &str,
     provider_request: &ChatCompletionRequest,
     start: Instant,
+    attribution: Option<crate::services::usage_tracking::UsageAttribution>,
 ) -> Result<axum::response::Response, GatewayError> {
     let provider_id = provider_id.to_string();
     let model = model.to_string();
@@ -37,7 +38,11 @@ pub(crate) async fn handle_streaming(
     let gateway_key_id_for_track = gateway_key_id.clone();
     let started = start;
 
-    let stream_result = provider.chat_completion_stream(provider_request.clone()).await;
+    // Node-route identity mask (None for direct provider and plain combo paths).
+    let mask = provider_request.mask.clone();
+    let stream_result = provider
+        .chat_completion_stream(provider_request.clone())
+        .await;
 
     match stream_result {
         Ok(chat_result) => {
@@ -54,6 +59,7 @@ pub(crate) async fn handle_streaming(
                     &endpoint,
                     failed.error.http_status().unwrap_or(503) as i64,
                     &failed.error.to_string(),
+                    attribution.as_ref(),
                 )
                 .await;
             }
@@ -73,7 +79,13 @@ pub(crate) async fn handle_streaming(
             let endpoint_w = endpoint.clone();
             let started_w = start;
             let key_id_w = used_key_id_for_track.clone();
+            let attribution_w = attribution.clone();
+            let mask_w = mask.clone();
+            // One completion id per request: computed once, reused by every chunk.
+            let mask_id = mask.as_ref().map(|m| m.masked_id());
             let stream = chat_result.stream.then(move |chunk| {
+                let mask_w = mask_w.clone();
+                let mask_id = mask_id.clone();
                 let recorder_w = recorder_w.clone();
                 let saved_flag_w = saved_flag_w.clone();
                 let state_w = state_w.clone();
@@ -82,6 +94,7 @@ pub(crate) async fn handle_streaming(
                 let gateway_key_id_w = gateway_key_id_w.clone();
                 let endpoint_w = endpoint_w.clone();
                 let key_id_w = key_id_w.clone();
+                let attribution_w = attribution_w.clone();
                 async move {
                     match chunk {
                         Ok(chunk) => {
@@ -115,9 +128,14 @@ pub(crate) async fn handle_streaming(
                                             completion_tokens: c,
                                         },
                                         ttft_ms,
+                                        attribution_w.as_ref(),
                                     )
                                     .await;
                                 });
+                            }
+                            let mut chunk = chunk;
+                            if let Some(mask) = mask_w.as_ref() {
+                                mask.apply_chunk_with_id(&mut chunk, mask_id.as_deref());
                             }
                             let json = serde_json::to_string(&chunk).unwrap_or_default();
                             Ok::<_, Infallible>(Event::default().data(json))
@@ -133,6 +151,7 @@ pub(crate) async fn handle_streaming(
                                 let gw_e = gateway_key_id_w.clone();
                                 let ep_e = endpoint_w.clone();
                                 let key_e = key_id_w.clone();
+                                let attribution_e = attribution_w.clone();
                                 let status_e = e.http_status().unwrap_or(502) as i64;
                                 let msg_e = e.to_string();
                                 tokio::spawn(async move {
@@ -146,6 +165,7 @@ pub(crate) async fn handle_streaming(
                                         &ep_e,
                                         status_e,
                                         &msg_e,
+                                        attribution_e.as_ref(),
                                     )
                                     .await;
                                 });
@@ -169,10 +189,11 @@ pub(crate) async fn handle_streaming(
 
             let full_stream = stream.chain(done);
 
-            let sse = Sse::new(full_stream)
-                .keep_alive(axum::response::sse::KeepAlive::new()
+            let sse = Sse::new(full_stream).keep_alive(
+                axum::response::sse::KeepAlive::new()
                     .interval(std::time::Duration::from_secs(15))
-                    .text("keep-alive"));
+                    .text("keep-alive"),
+            );
 
             let mut response = sse.into_response();
 
@@ -202,6 +223,7 @@ pub(crate) async fn handle_streaming(
                 &endpoint,
                 e.http_status().unwrap_or(500) as i64,
                 &e.to_string(),
+                attribution.as_ref(),
             )
             .await;
             Err(e)

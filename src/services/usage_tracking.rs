@@ -11,9 +11,9 @@
 // Adds 2026-07-28: `ttft_ms` (streaming-only) and `provider_api_key_id`
 // (which underlying provider key handled the request).
 
-use std::time::Instant;
 use serde_json::Value;
 use sqlx::PgPool;
+use std::time::Instant;
 use tokio::sync::broadcast;
 
 use crate::db::{self, UsageEntry};
@@ -30,7 +30,10 @@ pub struct UsageTracker {
 
 impl UsageTracker {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool, broadcast: None }
+        Self {
+            pool,
+            broadcast: None,
+        }
     }
 
     /// Wire the broadcast sender (called by `AppState::new`).
@@ -47,8 +50,10 @@ impl UsageTracker {
         db::save_request_usage(&pool, &entry).await;
         tracing::debug!(
             "usage saved: {}/{} prompt={} completion={} status={}",
-            entry.provider_id, entry.model_id,
-            entry.prompt_tokens, entry.completion_tokens,
+            entry.provider_id,
+            entry.model_id,
+            entry.prompt_tokens,
+            entry.completion_tokens,
             entry.status
         );
 
@@ -93,6 +98,13 @@ pub fn canonicalize_usage(raw: Option<&Value>) -> CanonicalUsage {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct UsageAttribution {
+    pub requested_model: String,
+    pub route: String,
+    pub workspace: Option<String>,
+}
+
 /// Helper for the success path of a streaming or non-streaming request.
 ///
 /// `started.elapsed()` fills `latency_ms`; `ttft_ms` should be `Some` only
@@ -110,6 +122,7 @@ pub async fn record_success(
     endpoint: &str,
     usage: CanonicalUsage,
     ttft_ms: Option<i64>,
+    attribution: Option<&UsageAttribution>,
 ) {
     tracker
         .save(UsageEntry {
@@ -127,6 +140,9 @@ pub async fn record_success(
             error_message: None,
             request_body: None,
             response_body: None,
+            requested_model: attribution.map(|a| a.requested_model.clone()),
+            route: attribution.map(|a| a.route.clone()),
+            workspace: attribution.and_then(|a| a.workspace.clone()),
         })
         .await;
 }
@@ -143,6 +159,7 @@ pub async fn record_error(
     endpoint: &str,
     status_code: i64,
     error_message: &str,
+    attribution: Option<&UsageAttribution>,
 ) {
     tracker
         .save(UsageEntry {
@@ -160,6 +177,9 @@ pub async fn record_error(
             error_message: Some(error_message.to_string()),
             request_body: None,
             response_body: None,
+            requested_model: attribution.map(|a| a.requested_model.clone()),
+            route: attribution.map(|a| a.route.clone()),
+            workspace: attribution.and_then(|a| a.workspace.clone()),
         })
         .await;
 }
@@ -176,7 +196,12 @@ pub struct StreamRecorder {
 }
 
 impl StreamRecorder {
-    pub fn record_chunk(&mut self, started_at: Instant, prompt: Option<i64>, completion: Option<i64>) {
+    pub fn record_chunk(
+        &mut self,
+        started_at: Instant,
+        prompt: Option<i64>,
+        completion: Option<i64>,
+    ) {
         if self.ttft_ms.is_none() {
             // First chunk we record tokens for = first-chunk arrival.
             self.ttft_ms = Some(started_at.elapsed().as_millis() as i64);

@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::Json;
 use axum::response::IntoResponse;
+use axum::Json;
 
 use crate::error::GatewayError;
 use crate::middleware::auth::GatewayKeyInfo;
@@ -21,6 +21,7 @@ pub(crate) async fn handle_non_streaming(
     model: &str,
     provider_request: &ChatCompletionRequest,
     start: Instant,
+    attribution: Option<crate::services::usage_tracking::UsageAttribution>,
 ) -> Result<axum::response::Response, GatewayError> {
     let provider_id_owned = provider_id.to_string();
     let model_owned = model.to_string();
@@ -32,10 +33,12 @@ pub(crate) async fn handle_non_streaming(
     match &result {
         Ok(chat_result) => {
             // Convert typed Usage to serde_json Value so canonicalize_usage works
-            let usage = chat_result.response.usage.as_ref().map(|u| serde_json::json!({
-                "prompt_tokens": u.prompt_tokens,
-                "completion_tokens": u.completion_tokens,
-            }));
+            let usage = chat_result.response.usage.as_ref().map(|u| {
+                serde_json::json!({
+                    "prompt_tokens": u.prompt_tokens,
+                    "completion_tokens": u.completion_tokens,
+                })
+            });
             let usage = canonicalize_usage(usage.as_ref());
             // TODO: surface the underlying provider_api_key_id once engines
             // attach it to ChatCompletionResponse. For now we have no way
@@ -50,6 +53,7 @@ pub(crate) async fn handle_non_streaming(
                 &endpoint,
                 usage,
                 None,
+                attribution.as_ref(),
             )
             .await;
 
@@ -65,6 +69,7 @@ pub(crate) async fn handle_non_streaming(
                     &endpoint,
                     failed.error.http_status().unwrap_or(503) as i64,
                     &failed.error.to_string(),
+                    attribution.as_ref(),
                 )
                 .await;
             }
@@ -82,6 +87,7 @@ pub(crate) async fn handle_non_streaming(
                 &endpoint,
                 e.http_status().unwrap_or(500) as i64,
                 &e.to_string(),
+                attribution.as_ref(),
             )
             .await;
             // Pass through as-is — GatewayError::into_response already emits

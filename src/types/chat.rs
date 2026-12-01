@@ -25,6 +25,11 @@ pub struct ChatCompletionRequest {
     /// Tool choice control: "auto", "none", "required", or {"type":"function","function":{"name":"..."}}
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<serde_json::Value>,
+    /// Runtime-only identity masking for workspace node routes. Never part of the
+    /// wire format: `#[serde(skip)]` keeps it out of the upstream body, and it is
+    /// only populated by the `<node>/<alias>` path. `None` = behave as before.
+    #[serde(skip)]
+    pub mask: Option<crate::api::chat::node_mask::MaskProfile>,
 }
 
 // ── Message ──
@@ -207,7 +212,9 @@ where
 /// Non-text parts (image_url, etc.) are ignored — only text parts are concatenated.
 /// String form: `"hello"` → `"hello"`
 /// Null/missing: `None`
-pub fn deserialize_content_string_or_array<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+pub fn deserialize_content_string_or_array<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {

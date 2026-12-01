@@ -95,6 +95,7 @@ pub async fn api_test_model(
         reasoning_effort: None,
         tool_choice: None,
         top_p: None,
+        mask: None,
     };
 
     let start = std::time::Instant::now();
@@ -129,7 +130,9 @@ pub async fn api_test_model(
                 "/admin/api/providers/:id/test",
                 tracked_usage,
                 None,
-            ).await;
+                None,
+            )
+            .await;
 
             // Log failed key attempts from fallback loop
             for failed in &result.failed_keys {
@@ -143,7 +146,9 @@ pub async fn api_test_model(
                     "/admin/api/providers/:id/test",
                     failed.error.http_status().unwrap_or(503) as i64,
                     &failed.error.to_string(),
-                ).await;
+                    None,
+                )
+                .await;
             }
 
             Json(TestModelResponse {
@@ -173,7 +178,9 @@ pub async fn api_test_model(
                 "/admin/api/providers/:id/test",
                 err_status,
                 &e.to_string(),
-            ).await;
+                None,
+            )
+            .await;
 
             Json(TestModelResponse {
                 ok: false,

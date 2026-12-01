@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use std::convert::Infallible;
+use std::sync::Arc;
 
 use axum::{
     extract::{Query, State},
@@ -13,9 +13,7 @@ use crate::state::AppState;
 
 /// Aggregate stats for the Usage page top cards.
 /// GET /admin/api/usage/stats
-pub async fn api_usage_stats(
-    State(state): State<Arc<AppState>>,
-) -> Json<crate::db::UsageStatsRow> {
+pub async fn api_usage_stats(State(state): State<Arc<AppState>>) -> Json<crate::db::UsageStatsRow> {
     Json(crate::db::usage_stats(&state.db).await)
 }
 
@@ -37,9 +35,7 @@ pub async fn api_usage_by_model(
 
 /// Today's (UTC) rollup — Dashboard "Today:" lines.
 /// GET /admin/api/usage/today
-pub async fn api_usage_today(
-    State(state): State<Arc<AppState>>,
-) -> Json<crate::db::UsageTodayRow> {
+pub async fn api_usage_today(State(state): State<Arc<AppState>>) -> Json<crate::db::UsageTodayRow> {
     Json(crate::db::usage_today(&state.db).await)
 }
 
@@ -84,7 +80,11 @@ pub async fn api_usage_logs(
     let offset = (page - 1) * limit;
     let logs = crate::db::usage_logs_page(&state.db, limit, offset).await;
     let total = crate::db::count_usage_logs(&state.db).await;
-    let total_pages = if limit == 0 { 1 } else { (total + limit - 1) / limit };
+    let total_pages = if limit == 0 {
+        1
+    } else {
+        (total + limit - 1) / limit
+    };
     Json(serde_json::json!({
         "logs": logs,
         "total": total,
@@ -127,11 +127,16 @@ pub async fn api_usage_stream(
 
 /// DELETE all usage rows. Use with caution — this is irreversible.
 /// POST /admin/api/logs/clear
-pub async fn api_clear_logs(
-    State(state): State<Arc<AppState>>,
-) -> Json<serde_json::Value> {
-    let _ = sqlx::query("DELETE FROM usage")
-        .execute(&state.db)
-        .await;
+pub async fn api_clear_logs(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let _ = sqlx::query("DELETE FROM usage").execute(&state.db).await;
     Json(serde_json::json!({ "ok": true }))
+}
+
+/// Dedicated Devora workspace usage report; all filtering is enforced in SQL.
+/// GET /admin/api/usage/devora
+pub async fn api_usage_devora(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let summary = crate::db::devora_usage_summary(&state.db).await;
+    let by_model = crate::db::devora_usage_by_model(&state.db).await;
+    let recent = crate::db::devora_usage_recent(&state.db, 100).await;
+    Json(serde_json::json!({ "summary": summary, "by_model": by_model, "recent": recent }))
 }

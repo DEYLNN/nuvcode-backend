@@ -1,9 +1,11 @@
 // Chat completions module — split for maintainability.
 pub mod combo;
+pub mod combo_live;
+pub mod node_mask;
 pub mod non_streaming;
 pub mod streaming;
 
-use axum::extract::{State, Extension};
+use axum::extract::{Extension, State};
 use axum::routing::post;
 use axum::{Json, Router};
 use std::sync::Arc;
@@ -35,7 +37,10 @@ async fn chat_completions(
 
     tracing::info!(
         "CHAT REQUEST: model={} stream={:?} msgs={} gw_key={}",
-        model, request.stream, request.messages.len(), gw_key.key_id
+        model,
+        request.stream,
+        request.messages.len(),
+        gw_key.key_id
     );
 
     // ── Pre-checks ──
@@ -66,23 +71,44 @@ async fn chat_completions(
     // to the real provider. Usage is tracked under the real provider, not combo.
     if raw_prefix == "combo" {
         let combo_name = model_name.to_string();
-        tracing::info!("COMBO ROUTE: combo_name={} is_streaming={}", combo_name, is_streaming);
+        tracing::info!(
+            "COMBO ROUTE: combo_name={} is_streaming={}",
+            combo_name,
+            is_streaming
+        );
         if is_streaming {
-            return combo::handle_combo_request_stream(
-                state, gw_key, request, combo_name, start,
-            ).await;
+            return combo::handle_combo_request_stream(state, gw_key, request, combo_name, start)
+                .await;
         } else {
-            return combo::handle_combo_request(
-                state, gw_key, request, combo_name, start,
-            ).await;
+            return combo::handle_combo_request(state, gw_key, request, combo_name, start).await;
         }
+    }
+
+    // ── Node routing (workspace model ids) ──
+    // A combo can be exposed as `<node>/<alias>` (e.g. devora-01/deepseek-v4-flash)
+    // so the same alias lives on several nodes with different tiers. Resolution is
+    // one indexed lookup; a miss falls through to normal provider resolution.
+    if let Some(combo_name) = crate::db::combo_by_node(&state.db, raw_prefix, model_name).await {
+        tracing::info!(
+            "NODE ROUTE: node={} alias={} -> combo={} is_streaming={}",
+            raw_prefix,
+            model_name,
+            combo_name,
+            is_streaming
+        );
+        if is_streaming {
+            return combo::handle_combo_request_stream(state, gw_key, request, combo_name, start)
+                .await;
+        }
+        return combo::handle_combo_request(state, gw_key, request, combo_name, start).await;
     }
 
     // Blocked model check — uses the raw prefix as the provider column for now;
     // admin UI enters blocked_models with the user-facing prefix (e.g. `nx`).
     if crate::db::is_model_blocked(&state.db, raw_prefix, model_name).await {
         return Err(GatewayError::ModelNotFound {
-            provider: raw_prefix.to_string(), model: model_name.to_string(),
+            provider: raw_prefix.to_string(),
+            model: model_name.to_string(),
         });
     }
 
@@ -110,11 +136,18 @@ async fn chat_completions(
                 return Err(GatewayError::ProviderNotFound(provider_id.clone()));
             }
         };
-        tracing::info!("CHAT: resolved prefix={} -> provider_id={}", raw_prefix, provider_id);
+        tracing::info!(
+            "CHAT: resolved prefix={} -> provider_id={}",
+            raw_prefix,
+            provider_id
+        );
         (provider_id, provider)
     }; // read lock released here — Arc clone holds provider alive
 
-    let mut all_models = provider.list_models().await.map_err(|_| GatewayError::Internal("Failed to list models".into()))?;
+    let mut all_models = provider
+        .list_models()
+        .await
+        .map_err(|_| GatewayError::Internal("Failed to list models".into()))?;
     // Merge user-added custom models so they pass the model check —
     // mirrors manager.list_all_models and the admin detail endpoint.
     for cm in crate::db::list_custom_models(&state.db, &provider_id).await {
@@ -132,16 +165,26 @@ async fn chat_completions(
     // the caller's `model` may use either the provider's UI prefix or its DB
     // row id as the leading segment.
     let model_suffix = model_name.to_string();
-    if !all_models.iter().any(|m| m.id == model || m.id.ends_with(&format!("/{}", model_suffix))) {
+    if !all_models
+        .iter()
+        .any(|m| m.id == model || m.id.ends_with(&format!("/{}", model_suffix)))
+    {
         tracing::warn!(
             "CHAT: model not found. requested={} provider_id={} available_count={}",
-            model, provider_id, all_models.len()
+            model,
+            provider_id,
+            all_models.len()
         );
         return Err(GatewayError::ModelNotFound {
-            provider: provider_id.to_string(), model: model_name.to_string(),
+            provider: provider_id.to_string(),
+            model: model_name.to_string(),
         });
     }
-    tracing::info!("CHAT: model verified={} dispatching to provider={}", model, provider_id);
+    tracing::info!(
+        "CHAT: model verified={} dispatching to provider={}",
+        model,
+        provider_id
+    );
 
     // ── Prepare request ──
 
@@ -154,18 +197,44 @@ async fn chat_completions(
     }
     normalize_tool_messages(&mut provider_request.messages);
 
-    // RTK: compress tool_result content before routing
-    rtk::compress(&state.db, &mut provider_request.messages).await;
-    // Caveman: inject terse system prompt
-    caveman::inject(&state.db, &mut provider_request.messages).await;
-    // Ponytail: inject "lazy senior dev" minimalism prompt
-    ponytail::inject(&state.db, &mut provider_request.messages).await;
+    // Style injectors (rtk/caveman/ponytail) are SKIPPED for masked workspace
+    // routes: a Devora alias must reach the model with exactly one system prompt
+    // (the alias' own). Stacking extra personas makes the model reason about
+    // "conflicting instructions", which leaks through reasoning_content.
+    if provider_request.mask.is_none() {
+        // RTK: compress tool_result content before routing
+        rtk::compress(&state.db, &mut provider_request.messages).await;
+        // Caveman: inject terse system prompt
+        caveman::inject(&state.db, &mut provider_request.messages).await;
+        // Ponytail: inject "lazy senior dev" minimalism prompt
+        ponytail::inject(&state.db, &mut provider_request.messages).await;
+    }
 
     // ── Route to handler ──
 
     if is_streaming {
-        streaming::handle_streaming(&state, &gw_key, provider.as_ref(), &provider_id, &model, &provider_request, start).await
+        streaming::handle_streaming(
+            &state,
+            &gw_key,
+            provider.as_ref(),
+            &provider_id,
+            &model,
+            &provider_request,
+            start,
+            None,
+        )
+        .await
     } else {
-        non_streaming::handle_non_streaming(&state, &gw_key, provider.as_ref(), &provider_id, &model, &provider_request, start).await
+        non_streaming::handle_non_streaming(
+            &state,
+            &gw_key,
+            provider.as_ref(),
+            &provider_id,
+            &model,
+            &provider_request,
+            start,
+            None,
+        )
+        .await
     }
 }

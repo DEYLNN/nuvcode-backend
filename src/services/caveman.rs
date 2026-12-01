@@ -2,8 +2,8 @@
 // Port of 9router open-sse/rtk/caveman.js
 // Append to existing system message (not insert new) to avoid conflict with Hermes prompt
 
-use sqlx::PgPool;
 use crate::types::chat::Message;
+use sqlx::PgPool;
 
 const PROMPTS: [(&str, &str); 3] = [
     ("lite", concat!(
@@ -44,14 +44,25 @@ const PROMPTS: [(&str, &str); 3] = [
 ];
 
 pub async fn inject(db: &PgPool, messages: &mut Vec<Message>) {
-    let level: String = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'caveman_enabled'")
-        .fetch_one(db)
-        .await
-        .unwrap_or_else(|_| "off".to_string());
+    let level: String =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key = 'caveman_enabled'")
+            .fetch_one(db)
+            .await
+            .unwrap_or_else(|_| "off".to_string());
 
-    if level == "off" { return; }
+    // Treat any explicit falsy value as disabled. Previously only "off" was
+    // recognised, so a stored "false" fell through to the default level and
+    // silently injected the strongest prompt.
+    let level = level.trim().to_ascii_lowercase();
+    if matches!(
+        level.as_str(),
+        "off" | "false" | "0" | "no" | "disabled" | ""
+    ) {
+        return;
+    }
 
-    let prompt = PROMPTS.iter()
+    let prompt = PROMPTS
+        .iter()
         .find(|(k, _)| *k == level.as_str())
         .map(|(_, p)| *p)
         .unwrap_or(PROMPTS[2].1); // default: ultra
@@ -66,12 +77,15 @@ pub async fn inject(db: &PgPool, messages: &mut Vec<Message>) {
     }
 
     // Fallback: no system message found, insert new
-    messages.insert(0, Message {
-        role: "system".to_string(),
-        content: Some(prompt.to_string()),
-        tool_calls: None,
-        tool_call_id: None,
-        name: None,
-        reasoning_content: None,
-    });
+    messages.insert(
+        0,
+        Message {
+            role: "system".to_string(),
+            content: Some(prompt.to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+        },
+    );
 }

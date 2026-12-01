@@ -175,7 +175,7 @@ impl KeyManager {
         self.gc(now);
 
         let selected_id = {
-            let states = self.states.lock().unwrap();
+            let states = self.states.lock().unwrap_or_else(|p| p.into_inner());
             let ctx = StrategyCtx {
                 keys: &states,
                 exclude_ids,
@@ -191,7 +191,7 @@ impl KeyManager {
             ));
         };
 
-        let mut states = self.states.lock().unwrap();
+        let mut states = self.states.lock().unwrap_or_else(|p| p.into_inner());
         let selected = states
             .iter_mut()
             .find(|ks| ks.key.id == selected_id)
@@ -251,7 +251,7 @@ impl KeyManager {
     /// `model=Some(...)` means only that model is locked on this key.
     pub fn lock_key_for_model(&self, key_id: &str, model: Option<&str>, status: u16, reason: String) {
         let now = Instant::now();
-        let mut states = self.states.lock().unwrap();
+        let mut states = self.states.lock().unwrap_or_else(|p| p.into_inner());
 
         // Compute cooldown
         let (cooldown_secs, new_backoff) = match status {
@@ -373,7 +373,7 @@ impl KeyManager {
     /// Get active count (keys not locked at account level).
     pub fn active_count(&self) -> usize {
         let now = Instant::now();
-        let states = self.states.lock().unwrap();
+        let states = self.states.lock().unwrap_or_else(|p| p.into_inner());
         states
             .iter()
             .filter(|s| !s.is_locked(now))
@@ -382,14 +382,14 @@ impl KeyManager {
 
     /// Total keys.
     pub fn total_count(&self) -> usize {
-        self.states.lock().unwrap().len()
+        self.states.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 
     /// Manually toggle key active state. Called from FE /keys/:id/toggle endpoint.
     /// `true` = enable (active), `false` = disable. Also resets the error counter
     /// when re-enabling, since admin override is treated as a fresh start.
     pub fn set_active(&self, key_id: &str, active: bool) -> Result<(), GatewayError> {
-        let mut states = self.states.lock().unwrap();
+        let mut states = self.states.lock().unwrap_or_else(|p| p.into_inner());
         let ks = states.iter_mut().find(|s| s.key.id == key_id)
             .ok_or_else(|| GatewayError::ProviderError(format!("Key not found: {}", key_id)))?;
         ks.key.is_active = active;
@@ -418,7 +418,7 @@ impl KeyManager {
     /// All currently locked keys with remaining cooldown info.
     pub fn locked_keys(&self) -> Vec<(String, u64, String)> {
         let now = Instant::now();
-        let states = self.states.lock().unwrap();
+        let states = self.states.lock().unwrap_or_else(|p| p.into_inner());
         states
             .iter()
             .filter_map(|s| {

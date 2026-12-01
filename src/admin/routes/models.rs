@@ -44,9 +44,7 @@ pub async fn api_toggle_model(
 }
 
 /// Get all disabled model IDs
-pub async fn api_disabled_models(
-    State(state): State<Arc<AppState>>,
-) -> Json<Vec<String>> {
+pub async fn api_disabled_models(State(state): State<Arc<AppState>>) -> Json<Vec<String>> {
     let rows: Vec<String> = sqlx::query_scalar("SELECT model_id FROM disabled_models")
         .fetch_all(&state.db)
         .await
@@ -55,54 +53,64 @@ pub async fn api_disabled_models(
 }
 
 /// Get all models grouped by provider with enabled/disabled status
-pub async fn api_all_models(
-    State(state): State<Arc<AppState>>,
-) -> Json<serde_json::Value> {
+pub async fn api_all_models(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let pm = state.provider_manager.read().await;
     let all_models = pm.list_all_models().await;
 
-    let disabled: std::collections::HashSet<String> = sqlx::query_scalar("SELECT model_id FROM disabled_models")
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+    let disabled: std::collections::HashSet<String> =
+        sqlx::query_scalar("SELECT model_id FROM disabled_models")
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
 
-    let mut providers_map: std::collections::BTreeMap<String, Vec<serde_json::Value>> = std::collections::BTreeMap::new();
+    let mut providers_map: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
+        std::collections::BTreeMap::new();
     for m in &all_models {
         let parts: Vec<&str> = m.id.split('/').collect();
-        let provider = parts.first().unwrap_or(&"unknown").to_string();
+        let prefix = parts.first().unwrap_or(&"unknown");
+        let provider = if m.owned_by == "devora" {
+            format!("devora · {prefix}")
+        } else {
+            (*prefix).to_string()
+        };
         let is_disabled = disabled.contains(&m.id);
-        providers_map.entry(provider).or_default().push(serde_json::json!({
-            "id": m.id,
-            "owned_by": m.owned_by,
-            "enabled": !is_disabled,
-            "context_length": m.context_length,
-        }));
+        providers_map
+            .entry(provider)
+            .or_default()
+            .push(serde_json::json!({
+                "id": m.id,
+                "owned_by": m.owned_by,
+                "enabled": !is_disabled,
+                "context_length": m.context_length,
+            }));
     }
 
-    // Append active combos as a virtual "combo" provider group so the admin
-    // Models page can show them alongside real providers, with enable/disable
-    // and context length — same toggle UX as real models.
+    // Plain combos stay under "combo". Node-based routes are shown in their own
+    // group so the Models admin page no longer displays them as combo/ models.
     {
-        let combo_rows: Vec<(String, String, i64, bool)> = sqlx::query_as(
-            "SELECT id, name, min_context, is_active FROM combos ORDER BY name"
+        let combo_rows: Vec<(String, i64, bool)> = sqlx::query_as(
+            "SELECT name, min_context, is_active FROM combos WHERE node IS NULL ORDER BY name",
         )
         .fetch_all(&state.db)
         .await
         .unwrap_or_default();
         if !combo_rows.is_empty() {
-            let combo_entry = combo_rows.into_iter().map(|(_id, name, min_ctx, is_active)| {
-                let model_id = format!("combo/{}", name);
-                let is_disabled = disabled.contains(&model_id);
-                serde_json::json!({
-                    "id": model_id,
-                    "owned_by": "combo",
-                    "enabled": !is_disabled,
-                    "context_length": if min_ctx > 0 { Some(min_ctx as u32) } else { None },
-                    "combo_active": is_active,
+            let combo_entry = combo_rows
+                .into_iter()
+                .map(|(name, min_ctx, is_active)| {
+                    let model_id = format!("combo/{}", name);
+                    let is_disabled = disabled.contains(&model_id);
+                    serde_json::json!({
+                        "id": model_id,
+                        "owned_by": "combo",
+                        "enabled": !is_disabled,
+                        "context_length": if min_ctx > 0 { Some(min_ctx as u32) } else { None },
+                        "combo_active": is_active,
+                    })
                 })
-            }).collect::<Vec<_>>();
+                .collect::<Vec<_>>();
             providers_map.insert("combo".to_string(), combo_entry);
         }
     }
@@ -114,18 +122,19 @@ pub async fn api_all_models(
 pub async fn api_blocked_models(
     State(state): State<Arc<AppState>>,
 ) -> Json<Vec<serde_json::Value>> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT provider_id, model_id FROM blocked_models"
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT provider_id, model_id FROM blocked_models")
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(provider_id, model_id): (String, String)| (provider_id, model_id))
+            .collect();
+    Json(
+        rows.into_iter()
+            .map(|(p, m)| serde_json::json!({ "provider": p, "model": m }))
+            .collect(),
     )
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default()
-    .into_iter()
-    .map(|(provider_id, model_id): (String, String)| {
-        (provider_id, model_id)
-    })
-    .collect();
-    Json(rows.into_iter().map(|(p, m)| serde_json::json!({ "provider": p, "model": m })).collect())
 }
 
 /// Bulk enable or disable all models for a provider in one call.
