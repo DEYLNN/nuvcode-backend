@@ -20,13 +20,18 @@ struct ComboConfig {
     min_context: i64,
     /// Identity mask for node routes. `None` for plain combos => unchanged behaviour.
     mask: Option<crate::api::chat::node_mask::MaskProfile>,
+    /// Workspace node this combo belongs to (`devora-01`, `devora-02`, ...).
+    /// Any node route streams LIVE regardless of whether an identity mask is
+    /// configured: heartbeats exist to beat the client's idle ceiling, not to
+    /// rename models, so the two concerns must not share a gate.
+    node: Option<String>,
     route: String,
     workspace: Option<String>,
 }
 
 async fn fetch_combo(db: &sqlx::PgPool, combo_name: &str) -> Result<ComboConfig, GatewayError> {
-    let row = sqlx::query_as::<_, (String, String, bool, i64, Option<String>, Option<String>, Option<String>, Option<String>, bool, String, Option<String>)>(
-        "SELECT tiers, strategy, is_active, min_context, alias, identity_name, system_prompt, identity_map, sanitize_errors, name, workspace \
+    let row = sqlx::query_as::<_, (String, String, bool, i64, Option<String>, Option<String>, Option<String>, Option<String>, bool, String, Option<String>, Option<String>)>(
+        "SELECT tiers, strategy, is_active, min_context, alias, identity_name, system_prompt, identity_map, sanitize_errors, name, workspace, node \
          FROM combos WHERE name = $1 OR id = $2"
     )
     .bind(combo_name)
@@ -51,6 +56,7 @@ async fn fetch_combo(db: &sqlx::PgPool, combo_name: &str) -> Result<ComboConfig,
         sanitize_errors,
         actual_name,
         workspace,
+        node,
     ) = row;
     // Only node aliases (alias set) can be masked; plain combos leave it `None`.
     let mask = if is_active {
@@ -98,6 +104,7 @@ async fn fetch_combo(db: &sqlx::PgPool, combo_name: &str) -> Result<ComboConfig,
         strategy,
         min_context,
         mask,
+        node,
         route: actual_name,
         workspace,
     })
@@ -461,7 +468,15 @@ pub(crate) async fn handle_combo_request_stream(
     // chunk, so a walking failover never looks like a dead connection to the
     // client (Bun's fetch otherwise gives up after ~300s without headers).
     // Plain combos keep the answer-only-when-proven contract unchanged.
-    if cfg.mask.is_some() {
+    //
+    // The gate is the NODE, not the mask: heartbeats exist to keep the client's
+    // idle timer fed while tiers walk, and identity masking is a separate,
+    // optional concern. Gating on `mask` alone (which is opt-in and requires
+    // `identity_name` or `system_prompt`) left every node route on the plain
+    // path, where a stalled tier runs the full route budget in silence and the
+    // caller sees a 502 instead of a failover.
+    let is_node_route = cfg.node.as_deref().is_some_and(|n| !n.trim().is_empty());
+    if cfg.mask.is_some() || is_node_route {
         let live_tiers: Vec<crate::api::chat::combo_live::LiveTier> = tier_providers
             .into_iter()
             .map(|(idx, tier_model, model_name, provider_id, provider)| {

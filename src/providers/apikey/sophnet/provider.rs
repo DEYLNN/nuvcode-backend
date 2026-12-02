@@ -139,6 +139,11 @@ impl Provider for SopProvider {
         let mut last_status: Option<u16> = None;
         let total = self.keys.total_count();
         let mut last_attempted_key_id: Option<String> = None;
+        // Whether every attempt so far died on an account error (401/403). When the whole
+        // rotation is exhausted that way, the honest answer is "no keys left" (503), not
+        // the last key's 403 — a 403 reads as "you may not use this model" and hides the
+        // fact that the pool is simply empty.
+        let mut all_account_errors = true;
         for _ in 0..total {
             let key = match self.keys.next_excluding(None, &excluded) {
                 Ok(key) => key,
@@ -190,6 +195,8 @@ impl Provider for SopProvider {
                     last_status = e.http_status();
                     if is_account_error(last_status) {
                         self.keys.lock_key(&key_id, last_status.unwrap_or(403), e.to_string());
+                    } else {
+                        all_account_errors = false;
                     }
                     last_error = Some(e.to_string());
                     failed.push(FailedKeyAttempt { key_id, error: e });
@@ -198,6 +205,18 @@ impl Provider for SopProvider {
             }
         }
         if let Some(key_id) = last_attempted_key_id {
+            // Every key was refused for an account reason => the pool is genuinely empty.
+            // Report 503 `no_available_keys` so callers and combos treat it as "this
+            // provider is out of capacity" and fail over, instead of misreading a 403 as a
+            // permanent permission error on the model itself.
+            if all_account_errors && is_account_error(last_status) {
+                return Err(GatewayError::NoAvailableKeys(format!(
+                    "{}: all {} key(s) refused (last status {:?})",
+                    constants::PROVIDER_ID,
+                    total,
+                    last_status
+                )));
+            }
             return Err(GatewayError::ProviderHttpError {
                 status: last_status.unwrap_or(503),
                 body: last_error.unwrap_or_default(),

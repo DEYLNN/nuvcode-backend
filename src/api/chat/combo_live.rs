@@ -70,10 +70,19 @@ pub(crate) fn peek_timeout() -> Duration {
 }
 
 /// Wall clock the whole route may spend before we stop trying more tiers.
-/// Deliberately generous: heartbeats removed the client ceiling, so this only
-/// bounds a route that will never answer at all.
+///
+/// This must stay BELOW every idle ceiling in front of the gateway, because it
+/// is the only deadline that produces a useful answer. If the route outlives
+/// them, the client's own fetch dies first and the caller sees a bare 502 with
+/// no explanation. Two ceilings matter: Bun's `fetch` socket-idle default
+/// (300s) and cloudflared's ~100s of silence before it drops the stream — the
+/// latter is why the LIVE path heartbeats every `keepalive_interval()`.
+///
+/// Default 240s: comfortably under Bun's 300s, so a doomed route reports
+/// "route budget exhausted" through the normal error frame instead of being
+/// amputated mid-flight.
 pub(crate) fn route_budget() -> Duration {
-    Duration::from_secs(env_secs("NUV_DEVORA_ROUTE_BUDGET_SECS", 900))
+    Duration::from_secs(env_secs("NUV_DEVORA_ROUTE_BUDGET_SECS", 240))
 }
 
 fn keepalive_interval() -> Duration {
