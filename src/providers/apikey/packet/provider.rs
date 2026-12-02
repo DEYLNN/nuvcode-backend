@@ -17,10 +17,14 @@ use super::client::PktClient;
 use super::constants;
 use super::mapper::PktMapper;
 
-/// Packet AI provider — locks keys on 401/403 (dead/invalid credentials).
-/// Other errors (429, 5xx) do not lock — key stays available for retry.
+/// Packet AI provider — locks keys on 401 only (see `should_lock_error`).
+/// 403 (Cloudflare challenge), 429 and 5xx do not lock — key stays available.
+// Lock only on 401 (credential actually dead).
+// 403 on Packet is a Cloudflare challenge — transient, the key itself is
+// fine. Locking/deactivating on it retires healthy keys during a CF storm,
+// so Zhen wants 403 excluded from the lock policy (2026-12-01).
 fn should_lock_error(status: u16) -> bool {
-    status == 401 || status == 403
+    status == 401
 }
 
 pub struct PktProvider {
@@ -229,5 +233,30 @@ impl Provider for PktProvider {
     }
     fn active_keys(&self) -> usize {
         self.keys.active_count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_lock_error;
+
+    /// Zhen's policy (2026-12-01): Packet uses HTTP 403 for Cloudflare
+    /// challenges — the key is healthy, so 403 must never lock or deactivate
+    /// it. Only 401 (credential actually dead) retires a key.
+    #[test]
+    fn cf_challenge_403_does_not_lock() {
+        assert!(!should_lock_error(403), "403 is a transient CF challenge");
+    }
+
+    #[test]
+    fn dead_credential_401_locks() {
+        assert!(should_lock_error(401));
+    }
+
+    #[test]
+    fn transient_and_server_errors_never_lock() {
+        for status in [400u16, 402, 408, 429, 500, 502, 503, 504] {
+            assert!(!should_lock_error(status), "{status} must stay retryable");
+        }
     }
 }
