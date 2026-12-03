@@ -97,10 +97,11 @@ pub fn classify_http_error(status: u16, body: &str) -> ClassifiedError {
         401 | 403 => {
             ClassifiedError::retryable(ProviderErrorKind::Auth, Some(status), Some(status))
         }
-        // 400/402/407 (request shape / billing, not a dead key) and 429
-        // (upstream quota): retryable for failover but never locked —
-        // handled like 5xx transient, the key stays available.
-        400 | 402 | 407 | 429 => ClassifiedError {
+        // 400 (bad request shape) stays retryable without lock.
+        // 402 (billing/payment required): retryable for failover AND locks the key
+        // like 401/403 — billing-exhausted keys shouldn't be retried immediately.
+        // 407 (proxy auth) and 429 (upstream quota): retryable but never locked.
+        400 | 407 | 429 => ClassifiedError {
             kind: if status == 429 {
                 ProviderErrorKind::RateLimit
             } else {
@@ -110,6 +111,11 @@ pub fn classify_http_error(status: u16, body: &str) -> ClassifiedError {
             retryable: true,
             lock_status: None,
         },
+        402 => ClassifiedError::retryable(
+            ProviderErrorKind::Auth,
+            Some(status),
+            Some(status),
+        ),
         // 404/410/422 → permanent (invalid request, jangan failover)
         404 | 410 | 422 => ClassifiedError::permanent(Some(status)),
         // 5xx + transient → retryable, but don't lock (upstream issue, not key problem)
@@ -177,10 +183,10 @@ impl ClassifiedError {
 mod tests {
     use super::*;
 
-    // 401/403 are the only statuses that may lock a key.
+    // Only 401/403/402 lock a key. 402 (billing) locks like auth now.
     #[test]
-    fn lock_only_on_401_403() {
-        for status in [400u16, 402, 407, 429, 500, 502, 503, 504] {
+    fn lock_only_on_401_402_403() {
+        for status in [400u16, 407, 429, 500, 502, 503, 504] {
             let c = classify_provider_error(&GatewayError::ProviderHttpError {
                 status,
                 body: String::new(),
@@ -193,7 +199,7 @@ mod tests {
                 c.lock_status
             );
         }
-        for status in [401u16, 403] {
+        for status in [401u16, 402, 403] {
             let c = classify_provider_error(&GatewayError::ProviderHttpError {
                 status,
                 body: String::new(),

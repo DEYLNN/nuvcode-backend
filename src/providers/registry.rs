@@ -92,6 +92,8 @@ impl ProviderRegistry {
         register_provider!(registry, "tr", crate::providers::apikey::tokenrouter::provider::TrProvider::new_with_keys, db);
         // Runcomputer Cloud — cloned from tokenrouter. Locks on 401 only (403 = CF/WAF challenge).
         register_provider!(registry, "run", crate::providers::apikey::runcomputer::provider::RunProvider::new_with_keys, db);
+        // BozRouter — cloned from TokenRouter. Locks on 401 only; 403/429/5xx stay retryable.
+        register_provider!(registry, "boz", crate::providers::apikey::bozrouter::provider::BozProvider::new_with_keys, db);
 
         registry
     }

@@ -112,13 +112,25 @@ async fn fetch_combo(db: &sqlx::PgPool, combo_name: &str) -> Result<ComboConfig,
 
 // ── Token estimation ──
 
+/// The cl100k_base BPE, built once per process.
+///
+/// `tiktoken_rs::cl100k_base()` decodes and assembles the ~100k-entry vocabulary on every
+/// call — it is not a cached handle. Calling it per request meant rebuilding that table for
+/// every combo request, and with prompts of 120k–300k tokens the tokenize pass dominated CPU
+/// on all tokio workers (4 workers pinned at ~21% with no I/O wait). The table is immutable,
+/// so one `OnceLock` removes the rebuild entirely.
+static CL100K: std::sync::OnceLock<Option<tiktoken_rs::CoreBPE>> = std::sync::OnceLock::new();
+
+fn cl100k() -> Option<&'static tiktoken_rs::CoreBPE> {
+    CL100K.get_or_init(|| tiktoken_rs::cl100k_base().ok()).as_ref()
+}
+
 /// Estimate input tokens using cl100k_base BPE.
 /// Sums role + content tokens, adds ~4 tokens overhead per message.
+///
+/// Returns 0 when the BPE is unavailable, which callers already treat as "unknown".
 pub(crate) fn estimate_input_tokens(request: &ChatCompletionRequest) -> usize {
-    let bpe = match tiktoken_rs::cl100k_base() {
-        Ok(b) => b,
-        Err(_) => return 0,
-    };
+    let Some(bpe) = cl100k() else { return 0 };
     let mut total = 0usize;
     for msg in &request.messages {
         total += bpe.encode_with_special_tokens(&msg.role).len();
@@ -132,24 +144,55 @@ pub(crate) fn estimate_input_tokens(request: &ChatCompletionRequest) -> usize {
 
 // ── Tier context lookup ──
 
-/// Look up context_length for a tier model from the provider model list.
-pub(crate) async fn get_tier_ctx(pm: &ProviderManager, tier_model: &str) -> Option<u32> {
-    let models = pm.list_all_models().await;
-    models
-        .iter()
-        .find(|m| m.id == tier_model)
-        .and_then(|m| m.context_length)
-    // If model not found in registry, return None — caller treats as "unknown ctx, don't skip"
+/// Context windows for a batch of tier model ids, resolved in ONE provider sweep.
+///
+/// `get_tier_ctx` used to call `pm.list_all_models()` once per tier, and that sweep
+/// issues one `custom_models` query per registered provider. With ~46 providers and a
+/// multi-tier combo that is ~184 identical queries per request — measured live at ~127
+/// `custom_models` scans per second against a 42-row table. The sweep's result does not
+/// depend on which tier is being looked up, so resolve every tier from a single sweep
+/// instead of one sweep each.
+async fn tier_ctx_map(pm: &ProviderManager, tier_models: &[String]) -> std::collections::HashMap<String, u32> {
+    let mut wanted: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for t in tier_models {
+        wanted.insert(t.as_str());
+    }
+
+    let mut found: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    for m in pm.list_all_models().await {
+        // Tiers are written `provider/model`; the sweep yields ids in that same shape, so a
+        // direct match covers the common case and the suffix check covers a tier written
+        // without its provider prefix.
+        if wanted.contains(m.id.as_str()) {
+            found.insert(m.id.clone(), m.context_length.unwrap_or(0));
+            continue;
+        }
+        if let Some((_, suffix)) = m.id.split_once('/') {
+            if wanted.contains(suffix) && !found.contains_key(suffix) {
+                found.insert(suffix.to_string(), m.context_length.unwrap_or(0));
+            }
+        }
+    }
+    found
 }
 
 /// Get the combo's virtual context_length based on strategy.
 /// fallback & round_robin → min(ctx tiers) — conservative, avoid overflow.
 /// balanced → max(ctx tiers) — will pick the tier that fits.
+#[allow(dead_code)]
 pub(crate) async fn combo_ctx(pm: &ProviderManager, tiers: &[String], strategy: &str) -> u32 {
-    let mut ctxs = Vec::with_capacity(tiers.len());
-    for tier in tiers {
-        ctxs.push(get_tier_ctx(pm, tier).await.unwrap_or(0));
-    }
+    // One provider sweep for every tier instead of one per tier (see `tier_ctx_map`).
+    let ctx_map = tier_ctx_map(pm, tiers).await;
+    let ctxs: Vec<u32> = tiers
+        .iter()
+        .map(|t| {
+            ctx_map
+                .get(t.as_str())
+                .or_else(|| t.split_once('/').and_then(|(_, s)| ctx_map.get(s)))
+                .copied()
+                .unwrap_or(0)
+        })
+        .collect();
     let known: Vec<u32> = ctxs.iter().copied().filter(|&c| c > 0).collect();
     if known.is_empty() {
         return 0;
@@ -177,11 +220,18 @@ async fn compute_tier_order(
     estimated_tokens: usize,
 ) -> Vec<usize> {
     let ctxs: Vec<u32> = {
-        let mut v = Vec::with_capacity(cfg.tiers.len());
-        for tier in &cfg.tiers {
-            v.push(get_tier_ctx(pm, tier).await.unwrap_or(0));
-        }
-        v
+        // One sweep for all tiers — `get_tier_ctx` per tier multiplied the provider-wide
+        // `custom_models` query by the tier count.
+        let map = tier_ctx_map(pm, &cfg.tiers).await;
+        cfg.tiers
+            .iter()
+            .map(|t| {
+                map.get(t.as_str())
+                    .or_else(|| t.split_once('/').and_then(|(_, s)| map.get(s)))
+                    .copied()
+                    .unwrap_or(0)
+            })
+            .collect()
     };
     order_tiers(&ctxs, &cfg.strategy, estimated_tokens)
 }

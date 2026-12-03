@@ -776,7 +776,7 @@ pub async fn remove_custom_provider_model(
 
 // ── Custom Models (per-provider user-added model entries) ──
 
-#[derive(Debug, serde::Serialize, sqlx::FromRow)]
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
 pub struct CustomModelRow {
     pub id: String,
     pub provider_id: String,
@@ -788,14 +788,74 @@ pub struct CustomModelRow {
     pub created_at: String,
 }
 
-pub async fn list_custom_models(pool: &PgPool, provider_id: &str) -> Vec<CustomModelRow> {
-    sqlx::query_as::<_, CustomModelRow>(
-        "SELECT * FROM custom_models WHERE provider_id = $1 ORDER BY model_id",
+/// Every row of `custom_models`, cached as one immutable snapshot.
+///
+/// `list_custom_models` is called from `list_models()` of every provider, and
+/// `ProviderManager::list_all_models` sweeps all registered providers — so a single combo
+/// request used to issue one identical `custom_models` query per provider (~46), and
+/// `compute_tier_order` used to repeat that sweep per tier. Measured live at ~127
+/// `custom_models` scans/second against a 42-row table.
+///
+/// The whole table is 64 kB, so keeping it in memory and filtering per provider turns
+/// 46 queries into one. The snapshot is refreshed on demand: admin writes invalidate it
+/// explicitly (`invalidate_custom_models`), and a short TTL is the safety net for a path
+/// that forgets — including a row inserted straight through `psql`.
+struct CustomModelsSnapshot {
+    fetched_at: std::time::Instant,
+    rows: Vec<CustomModelRow>,
+}
+
+/// Short on purpose: it only has to cover writes that bypass the admin handlers.
+const CUSTOM_MODELS_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+static CUSTOM_MODELS: std::sync::RwLock<Option<CustomModelsSnapshot>> = std::sync::RwLock::new(None);
+
+/// Drop the snapshot so the next read refetches. Call this after any write to the table.
+pub fn invalidate_custom_models() {
+    if let Ok(mut guard) = CUSTOM_MODELS.write() {
+        *guard = None;
+    }
+}
+
+/// All custom-model rows, from cache when fresh.
+///
+/// The lock is released before the query runs: holding a write lock across an await
+/// would queue every other reader behind one fetch, which is the stall this is meant to
+/// remove. Two concurrent misses may therefore both fetch; that is harmless (same data)
+/// and far cheaper than serialising callers.
+async fn custom_models_snapshot(pool: &PgPool) -> Vec<CustomModelRow> {
+    if let Ok(guard) = CUSTOM_MODELS.read() {
+        if let Some(snap) = guard.as_ref() {
+            if snap.fetched_at.elapsed() < CUSTOM_MODELS_TTL {
+                return snap.rows.clone();
+            }
+        }
+    }
+
+    let rows = sqlx::query_as::<_, CustomModelRow>(
+        "SELECT * FROM custom_models ORDER BY provider_id, model_id",
     )
-    .bind(provider_id)
     .fetch_all(pool)
     .await
-    .unwrap_or_default()
+    .unwrap_or_default();
+
+    if let Ok(mut guard) = CUSTOM_MODELS.write() {
+        *guard = Some(CustomModelsSnapshot {
+            fetched_at: std::time::Instant::now(),
+            rows: rows.clone(),
+        });
+    }
+    rows
+}
+
+pub async fn list_custom_models(pool: &PgPool, provider_id: &str) -> Vec<CustomModelRow> {
+    // Filtered in memory from the process-wide snapshot — one query for the whole table
+    // instead of one per provider, per call site.
+    custom_models_snapshot(pool)
+        .await
+        .into_iter()
+        .filter(|r| r.provider_id == provider_id)
+        .collect()
 }
 
 pub async fn add_custom_model(
@@ -820,6 +880,9 @@ pub async fn add_custom_model(
     .bind(tools)
     .execute(pool)
     .await?;
+    // A write through this path must be visible on the very next read — the admin adds a
+    // model and immediately reloads the page.
+    invalidate_custom_models();
     Ok(r.rows_affected() > 0)
 }
 
@@ -833,6 +896,7 @@ pub async fn remove_custom_model(
         .bind(model_id)
         .execute(pool)
         .await?;
+    invalidate_custom_models();
     Ok(r.rows_affected() > 0)
 }
 

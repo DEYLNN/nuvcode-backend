@@ -4,6 +4,7 @@ use std::sync::Arc;
 use sqlx::PgPool;
 
 use crate::db::models::ApiKey;
+use crate::engine::helpers::lock_key_on_error;
 use crate::error::GatewayError;
 use crate::providers::key_manager::KeyManager;
 use crate::providers::result::{ChatResult, ChatStreamResult, FailedKeyAttempt};
@@ -16,8 +17,9 @@ use super::auth::NutCredential;
 use super::client::NutClient;
 use super::constants;
 
-/// Nutaraline provider — errors do not lock or deactivate keys. Each request
-/// tries every key at most once, then returns the last upstream error.
+/// Nutaraline provider — errors lock keys via the standard classifier.
+/// 402 (billing) locks with auth cooldown + auto-deactivate after 3 consecutive.
+/// Each request tries every key at most once, then returns the last upstream error.
 pub struct NutProvider {
     metadata: ProviderMetadata,
     keys: KeyManager,
@@ -143,6 +145,7 @@ impl Provider for NutProvider {
                     excluded.push(key_id.clone());
                     last_status = e.http_status();
                     last_error = Some(e.to_string());
+                    let _ = lock_key_on_error(&self.keys, &key_id, &e);
                     failed.push(FailedKeyAttempt { key_id, error: e });
                     continue;
                 }
@@ -211,6 +214,7 @@ impl Provider for NutProvider {
                     excluded.push(key_id.clone());
                     last_status = e.http_status();
                     last_error = Some(e.to_string());
+                    let _ = lock_key_on_error(&self.keys, &key_id, &e);
                     failed.push(FailedKeyAttempt { key_id, error: e });
                     continue;
                 }

@@ -255,7 +255,7 @@ impl KeyManager {
 
         // Compute cooldown
         let (cooldown_secs, new_backoff) = match status {
-            401 | 403 => (self.config.auth_cooldown_secs, 0u32),
+            401 | 402 | 403 => (self.config.auth_cooldown_secs, 0u32),
             429 => {
                 let current_level = states
                     .iter()
