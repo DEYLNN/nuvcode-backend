@@ -98,6 +98,8 @@ impl ProviderRegistry {
         register_provider!(registry, "nm", crate::providers::apikey::nomask::provider::NMProvider::new_with_keys, db);
         // Megaseek — locks on 401 only.
         register_provider!(registry, "ms", crate::providers::apikey::megaseek::provider::MSProvider::new_with_keys, db);
+        // Subquadratic — Responses API only, locks on 401 only.
+        register_provider!(registry, "subq", crate::providers::apikey::subquadratic::provider::SubqProvider::new_with_keys, db);
 
         registry
     }

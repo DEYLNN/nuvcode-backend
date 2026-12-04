@@ -29,3 +29,4 @@ pub mod runcomputer;
 pub mod bozrouter;
 pub mod nomask;
 pub mod megaseek;
+pub mod subquadratic;
