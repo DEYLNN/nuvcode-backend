@@ -18,22 +18,22 @@ const ZERO_WIDTH: &[char] = &[
     '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}',
 ];
 
-/// True when a line is the Baruna attribution footer, e.g.
-/// `> *gpt-6-luna • Powered by Baruna Router (@Barunarouter_bot)*`,
-/// `_mercury-3 — via Baruna Router (@Barunarouter_bot)_`, or
-/// `_deepseek-v4-1-flash-1017 | Hosted by Baruna Router (@Barunarouter_bot)_`.
+/// True when a line is the Baruna attribution footer. Baruna randomises the
+/// phrase and wrapper per request, so match on the stable tokens instead of an
+/// exact string. Observed phrasings: `powered by`, `hosted by`, `via`,
+/// `routed via`, `served via`, `running on` — always followed by
+/// `Baruna Router (@Barunarouter_bot)`. Wrappers seen: `> *…*`, `*…*`, `_…_`,
+/// and the line may carry trailing zero-width chars.
 fn is_footer_line(line: &str) -> bool {
-    let l = line.trim().trim_start_matches(['>', '*', '_', ' ', '#', '-']);
+    let l = line.trim().trim_start_matches(['>', '*', '_', ' ', '#', '-']).to_ascii_lowercase();
     if l.is_empty() {
         return false;
     }
-    let low = l.to_ascii_lowercase();
-    if low.contains("baruna router") || low.contains("barunarouter") {
-        return true;
-    }
-    // Generic "<model> • Powered by/Hosted by/via ... Router" shapes.
-    (low.contains("powered by") || low.contains("hosted by") || low.contains("via ") || low.contains("routed via"))
-        && low.contains("router")
+    // Stable markers — any one of these identifies the attribution line.
+    l.contains("baruna router")
+        || l.contains("barunarouter")
+        || l.contains("baruna_router")
+        || (l.contains("baruna") && (l.contains("router") || l.contains("@baruna")))
 }
 
 /// Remove zero-width characters from a string.
@@ -55,19 +55,17 @@ fn strip_trailing_footer(s: &str) -> String {
 }
 
 /// Scrub a complete (non-streamed) assistant message: remove zero-width chars
-/// and drop a footer whether it sits at the very start or the very end.
+/// and drop any attribution footer line wherever it sits (Baruna places it at
+/// the head or tail in practice, but stripping every footer line is bulletproof
+/// against stray placement).
 fn scrub_response(raw: &str) -> String {
     let cleaned = strip_zw(raw);
-    // Leading footer: always the first line when present.
-    let mut lines = cleaned.splitn(2, '\n');
-    let first = lines.next().unwrap_or("");
-    let body = if is_footer_line(first) {
-        lines.next().unwrap_or("").trim_start_matches('\n').to_string()
-    } else {
-        cleaned.clone()
-    };
-    // Trailing footer: strip blank/footer lines from the end.
-    strip_trailing_footer(&body).trim().to_string()
+    let kept: Vec<&str> = cleaned
+        .lines()
+        .filter(|ln| !is_footer_line(ln))
+        .collect();
+    let joined = kept.join("\n");
+    joined.trim().to_string()
 }
 
 /// Streaming scrubber. The footer can appear either as the first content
@@ -480,7 +478,36 @@ mod tests {
         assert!(is_footer_line("> *gpt-6-luna • Powered by Baruna Router (@Barunarouter_bot)*"));
         assert!(is_footer_line("_mercury-3 — via Baruna Router (@Barunarouter_bot)_"));
         assert!(is_footer_line("_deepseek-v4-1-flash-1017 | Hosted by Baruna Router (@Barunarouter_bot)_"));
+        // Other observed phrasings — all share the "baruna router" marker.
+        assert!(is_footer_line("> *gpt-6.1-sol — via Baruna Router (@Barunarouter_bot)*"));
+        assert!(is_footer_line("_mercury-3 · Served via Baruna Router (@Barunarouter_bot)_\u{2060}\u{200b}"));
+        assert!(is_footer_line("*deepseek-4.1-flash-1m | Running on Baruna Router (@Barunarouter_bot)*"));
+        assert!(is_footer_line("*swe-2-flash-medium | Hosted by Baruna Router (@Barunarouter_bot)*"));
         assert!(!is_footer_line("Mountains rise above the land."));
+        assert!(!is_footer_line("The router connects networks."));
+    }
+
+    // Every phrasing + position variant observed across 25 real models must be
+    // fully scrubbed (no leftover "baruna", no residual zero-width).
+    #[test]
+    fn scrub_handles_all_real_variants() {
+        let cases = [
+            // leading footer, newline-separated answer
+            "> *gpt-6-luna | Routed via Baruna Router (@Barunarouter_bot)*\n\nThe sea is calm.",
+            // leading footer, extra blank line
+            "> *gpt-oss-120b | Powered by Baruna Router (@Barunarouter_bot)*\n\n\nAnswer here.",
+            // trailing footer
+            "The sea is calm.\n\n_deepseek-v4-1-flash-1017 | Hosted by Baruna Router (@Barunarouter_bot)_",
+            // trailing footer with zero-width glued to the line
+            "Answer.\n*swe-2-flash-medium | Hosted by Baruna Router (@Barunarouter_bot)*\u{2060}\u{200b}\u{200d}",
+            // footer on line 3 (after an intro paragraph)
+            "Line one.\n\n_deepseek-v4.1-flash · Hosted by Baruna Router (@Barunarouter_bot)_\n\nMore text.",
+        ];
+        for raw in cases {
+            let out = scrub_response(raw);
+            assert!(!out.to_ascii_lowercase().contains("baruna"), "footer left in {raw:?} -> {out:?}");
+            assert!(!out.chars().any(|c| ZERO_WIDTH.contains(&c)), "zero-width left in {raw:?}");
+        }
     }
 
     #[test]
