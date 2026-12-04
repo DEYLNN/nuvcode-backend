@@ -9,6 +9,17 @@ pub const STREAM_FIRST_CHUNK_TIMEOUT_SECS: u64 = 200;
 pub const STREAM_STALL_TIMEOUT_SECS: u64 = 360;
 pub const USER_AGENT: &str = "nuvcode/1.0";
 
+/// Per-key requests-per-minute cap for sop, read from `NUV_SOP_RPM` (default
+/// 10). Sophnet rate-limits on requests/min (TPM unknown), so a local cap keeps
+/// individual keys under the limit and lets the pool fail over instead of all
+/// keys getting 429'd at once. Set `NUV_SOP_RPM=0` to disable.
+pub fn sop_rpm() -> u32 {
+    std::env::var("NUV_SOP_RPM")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(10)
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelDef {
     pub id: &'static str,

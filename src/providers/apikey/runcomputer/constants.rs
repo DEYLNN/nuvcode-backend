@@ -4,7 +4,7 @@ pub const CATEGORY: &str = "apikey";
 pub const COLOR: &str = "#111827";
 pub const ICON_NAME: &str = "default_provider.png";
 // BASE_URL carries no /v1 — client.rs appends "/v1/chat/completions".
-pub const BASE_URL: &str = "https://api.runcomputer.cloud";
+pub const BASE_URL: &str = "https://api.runcomputer.id";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 // This upstream's reasoning model can spend ~30s before the first token, so the
 // stream windows follow packet's generous shape instead of tr's tight 64/120.
@@ -30,7 +30,7 @@ pub fn provider_spec() -> crate::providers::spec::ProviderSpec {
         full_name: "Runcomputer Cloud",
         category: CATEGORY,
         base_url: BASE_URL,
-        validate_url: "https://api.runcomputer.cloud/v1/models",
+        validate_url: "https://api.runcomputer.id/v1/models",
         compatible_api: "openai-chat",
         supports_streaming: true,
         supports_tools: true,

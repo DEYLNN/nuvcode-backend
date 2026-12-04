@@ -31,6 +31,13 @@ fn is_account_error(status: Option<u16>) -> bool {
     matches!(status, Some(401) | Some(403))
 }
 
+/// How many short waits before giving up when every key is over its RPM cap.
+const RPM_WAIT_TRIES: u32 = 3;
+/// Length of each wait (3 × 2s = 6s max). A request that lands mid-minute waits
+/// this long for the sliding window to free a slot, then fails with 429 only if
+/// the pool is still saturated.
+const RPM_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl SopProvider {
     pub fn new_with_keys(keys: Vec<ApiKey>, db: Arc<PgPool>) -> Self {
         let metadata = ProviderMetadata {
@@ -52,7 +59,8 @@ impl SopProvider {
         };
         Self {
             metadata,
-            keys: KeyManager::new_with_pool(keys, constants::PROVIDER_ID, Some((*db).clone())),
+            keys: KeyManager::new_with_pool(keys, constants::PROVIDER_ID, Some((*db).clone()))
+                .with_rpm(constants::sop_rpm()),
             client: SopClient::new(),
         }
     }
@@ -67,6 +75,34 @@ impl SopProvider {
                 context_length: Some(m.context_length),
             })
             .collect()
+    }
+
+    /// Acquire a key for this request. When the whole pool is momentarily over
+    /// its per-key RPM cap, wait a short while (RPM_WAIT_TRIES × RPM_WAIT) for
+    /// the sliding window to free a slot, then return `AllKeysRateLimited` (429)
+    /// if the pool is still saturated. Non-RPM errors (all keys locked, empty
+    /// pool) are returned immediately.
+    async fn acquire_key(&self, excluded: &[String]) -> Result<ApiKey, GatewayError> {
+        let mut waits = 0u32;
+        loop {
+            match self.keys.next_excluding(None, excluded) {
+                Ok(key) => return Ok(key),
+                Err(e @ GatewayError::AllKeysRateLimited(_)) => {
+                    if waits >= RPM_WAIT_TRIES {
+                        return Err(e);
+                    }
+                    waits += 1;
+                    tracing::info!(
+                        "SOP: all keys over RPM cap, waiting {}s (try {}/{})",
+                        RPM_WAIT.as_secs(),
+                        waits,
+                        RPM_WAIT_TRIES
+                    );
+                    tokio::time::sleep(RPM_WAIT).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     fn build_body(&self, request: &ChatCompletionRequest, stream: bool) -> serde_json::Value {
@@ -145,9 +181,17 @@ impl Provider for SopProvider {
         // fact that the pool is simply empty.
         let mut all_account_errors = true;
         for _ in 0..total {
-            let key = match self.keys.next_excluding(None, &excluded) {
+            let key = match self.acquire_key(&excluded).await {
                 Ok(key) => key,
-                Err(_) => break,
+                Err(e) => {
+                    // Preserve the real error (AllKeysRateLimited => 429, or
+                    // NoAvailableKeys => 503) instead of a generic break.
+                    if last_attempted_key_id.is_none() {
+                        return Err(e);
+                    }
+                    last_error = Some(e.to_string());
+                    break;
+                }
             };
             let key_id = key.id.clone();
             last_attempted_key_id = Some(key_id.clone());
@@ -246,9 +290,17 @@ impl Provider for SopProvider {
             ));
         }
         for _ in 0..total {
-            let key = match self.keys.next_excluding(None, &excluded) {
+            let key = match self.acquire_key(&excluded).await {
                 Ok(key) => key,
-                Err(_) => break,
+                Err(e) => {
+                    // Preserve the real error (AllKeysRateLimited => 429, or
+                    // NoAvailableKeys => 503) instead of a generic break.
+                    if last_attempted_key_id.is_none() {
+                        return Err(e);
+                    }
+                    last_error = Some(e.to_string());
+                    break;
+                }
             };
             let key_id = key.id.clone();
             last_attempted_key_id = Some(key_id.clone());

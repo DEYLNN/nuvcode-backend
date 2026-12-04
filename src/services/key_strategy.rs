@@ -166,6 +166,7 @@ mod tests {
             last_used_at: None,
             model_locks: std::collections::HashMap::new(),
             lock_reason: String::new(),
+            recent_picks: std::collections::VecDeque::new(),
         }
     }
 

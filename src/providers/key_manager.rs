@@ -34,6 +34,9 @@ pub struct KeyState {
     pub model_locks: HashMap<String, Instant>,
     /// Reason for the lock (human-readable).
     pub lock_reason: String,
+    /// Sliding-window timestamps of recent successful picks, for per-key RPM
+    /// throttling. Empty when throttling is disabled (rpm == 0).
+    pub recent_picks: std::collections::VecDeque<Instant>,
 }
 
 impl KeyState {
@@ -64,6 +67,11 @@ pub struct KeyLockConfig {
     pub rate_limit_backoff_max: u64,
     /// Transient errors (5xx): fixed cooldown.
     pub transient_cooldown_secs: u64,
+    /// Per-key requests-per-minute cap (sliding 60s window). 0 = disabled.
+    /// Local throttle: a key that already served `rpm` requests in the last
+    /// minute is skipped (other keys take over) so we stop hammering an upstream
+    /// that rate-limits on requests/min (e.g. sophnet).
+    pub rpm: u32,
 }
 
 impl Default for KeyLockConfig {
@@ -73,9 +81,13 @@ impl Default for KeyLockConfig {
             rate_limit_backoff_base: 90,
             rate_limit_backoff_max: 300,
             transient_cooldown_secs: 120,
+            rpm: 0,
         }
     }
 }
+
+/// Sliding window for the per-key RPM cap.
+const RPM_WINDOW: Duration = Duration::from_secs(60);
 
 /// Multi-key manager with pluggable selection strategy, account-level lock,
 /// per-model lock, exponential backoff, and fallback loop support.
@@ -114,6 +126,7 @@ impl KeyManager {
                 last_used_at: None,
                 model_locks: HashMap::new(),
                 lock_reason: String::new(),
+                recent_picks: std::collections::VecDeque::new(),
             })
             .collect();
         Self {
@@ -134,6 +147,18 @@ impl KeyManager {
     pub fn with_config(mut self, config: KeyLockConfig) -> Self {
         self.config = config;
         self
+    }
+
+    /// Set the per-key requests-per-minute cap (sliding 60s window). 0 disables.
+    pub fn with_rpm(mut self, rpm: u32) -> Self {
+        self.config.rpm = rpm;
+        self
+    }
+
+    /// Current RPM cap (0 = disabled). Used by providers to decide whether a
+    /// `AllKeysRateLimited` error should be retried after a short wait.
+    pub fn rpm(&self) -> u32 {
+        self.config.rpm
     }
 
     /// Collect garbage-expired locks (both account and model).
@@ -174,36 +199,77 @@ impl KeyManager {
         let now = Instant::now();
         self.gc(now);
 
-        let selected_id = {
-            let states = self.states.lock().unwrap_or_else(|p| p.into_inner());
-            let ctx = StrategyCtx {
-                keys: &states,
-                exclude_ids,
-                model,
-                now,
+        // RPM cap: an excluded set that also carries keys currently over their
+        // per-minute budget, so the strategy skips them and we fail over.
+        let mut local_excludes: Vec<String> = exclude_ids.to_vec();
+        // Whether any key was skipped specifically for the RPM cap (vs. passed-in
+        // excludes), so the terminal error is the right kind.
+        let mut rpm_limited = false;
+        // Bounded attempts so a full pool of rate-limited keys exits instead of
+        // looping forever.
+        let max_tries = self.total_count().max(1) * 2;
+        for _ in 0..max_tries {
+            let selected_id = {
+                let states = self.states.lock().unwrap_or_else(|p| p.into_inner());
+                let ctx = StrategyCtx {
+                    keys: &states,
+                    exclude_ids: &local_excludes,
+                    model,
+                    now,
+                };
+                self.strategy.select(&ctx).map(|ks| ks.key.id.clone())
             };
-            self.strategy.select(&ctx).map(|ks| ks.key.id.clone())
-        };
 
-        let Some(selected_id) = selected_id else {
-            return Err(GatewayError::NoAvailableKeys(
-                "All keys locked or unavailable".into(),
-            ));
-        };
+            let Some(selected_id) = selected_id else {
+                return Err(if rpm_limited {
+                    GatewayError::AllKeysRateLimited(
+                        "All keys hit their per-minute request cap".into(),
+                    )
+                } else {
+                    GatewayError::NoAvailableKeys("All keys locked or unavailable".into())
+                });
+            };
 
-        let mut states = self.states.lock().unwrap_or_else(|p| p.into_inner());
-        let selected = states
-            .iter_mut()
-            .find(|ks| ks.key.id == selected_id)
-            .ok_or_else(|| GatewayError::NoAvailableKeys("Selected key disappeared".into()))?;
-        selected.last_used_at = Some(now);
-        selected.consecutive_use_count += 1;
-        let key = selected.key.clone();
-        drop(selected);
-        for ks in states.iter_mut().filter(|ks| ks.key.id != selected_id) {
-            ks.consecutive_use_count = 0;
+            let mut states = self.states.lock().unwrap_or_else(|p| p.into_inner());
+            let selected = match states.iter_mut().find(|ks| ks.key.id == selected_id) {
+                Some(ks) => ks,
+                None => {
+                    return Err(GatewayError::NoAvailableKeys(
+                        "Selected key disappeared".into(),
+                    ))
+                }
+            };
+
+            // Enforce the per-key RPM window when configured.
+            if self.config.rpm > 0 {
+                selected
+                    .recent_picks
+                    .retain(|t| now.duration_since(*t) < RPM_WINDOW);
+                if selected.recent_picks.len() as u32 >= self.config.rpm {
+                    let over_id = selected.key.id.clone();
+                    rpm_limited = true;
+                    drop(states);
+                    local_excludes.push(over_id);
+                    continue;
+                }
+                selected.recent_picks.push_back(now);
+            }
+
+            selected.last_used_at = Some(now);
+            selected.consecutive_use_count += 1;
+            let key = selected.key.clone();
+            drop(states);
+            for ks in self.states.lock().unwrap_or_else(|p| p.into_inner()).iter_mut() {
+                if ks.key.id != selected_id {
+                    ks.consecutive_use_count = 0;
+                }
+            }
+            return Ok(key);
         }
-        Ok(key)
+
+        Err(GatewayError::AllKeysRateLimited(
+            "All keys hit their per-minute request cap".into(),
+        ))
     }
 
     /// Mark success on a key: unlock, reset backoff, reset consecutive count.
@@ -429,5 +495,60 @@ impl KeyManager {
                 Some((s.key.id.clone(), remaining, s.lock_reason.clone()))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod rpm_tests {
+    use super::*;
+    use crate::db::models::ApiKey;
+
+    fn mk_key(i: usize) -> ApiKey {
+        ApiKey {
+            id: format!("k{i}"),
+            provider_id: "sop".into(),
+            key_value: format!("sk-{i}"),
+            label: None,
+            is_active: true,
+            last_used_at: None,
+            consecutive_use_count: 0,
+            consecutive_error_count: 0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    // With rpm=1 and one key, the first pick succeeds and the second (same
+    // minute) is refused as AllKeysRateLimited.
+    #[test]
+    fn rpm_cap_one_key() {
+        let km = KeyManager::new(vec![mk_key(0)], "sop").with_rpm(1);
+        assert!(km.next_excluding(None, &[]).is_ok(), "first request allowed");
+        match km.next_excluding(None, &[]) {
+            Err(GatewayError::AllKeysRateLimited(_)) => {}
+            other => panic!("expected AllKeysRateLimited, got {other:?}"),
+        }
+    }
+
+    // Two keys, rpm=1: two requests spread across both keys then saturated.
+    #[test]
+    fn rpm_spreads_across_keys() {
+        let km = KeyManager::new(vec![mk_key(0), mk_key(1)], "sop").with_rpm(1);
+        let a = km.next_excluding(None, &[]).expect("key 1");
+        let b = km.next_excluding(None, &[]).expect("key 2");
+        assert_ne!(a.id, b.id, "second pick must use the other key");
+        assert!(matches!(
+            km.next_excluding(None, &[]),
+            Err(GatewayError::AllKeysRateLimited(_))
+        ));
+    }
+
+    // rpm=0 disables the cap entirely.
+    #[test]
+    fn rpm_zero_disables() {
+        let km = KeyManager::new(vec![mk_key(0)], "sop").with_rpm(0);
+        for _ in 0..100 {
+            assert!(km.next_excluding(None, &[]).is_ok());
+        }
     }
 }
