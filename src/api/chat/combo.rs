@@ -125,20 +125,73 @@ fn cl100k() -> Option<&'static tiktoken_rs::CoreBPE> {
     CL100K.get_or_init(|| tiktoken_rs::cl100k_base().ok()).as_ref()
 }
 
+/// Safety margin applied to the raw BPE estimate before it is compared with a
+/// tier's context window. A cl100k count drifts from the provider's own
+/// tokenizer by ~10-20% on code/tool-heavy payloads, and the completion shares
+/// the window with the prompt. 30% keeps tiers that genuinely fit while
+/// dropping the ones that only *look* like they fit.
+const CTX_SAFETY_PCT: usize = 30;
+
+/// `estimate` inflated by [`CTX_SAFETY_PCT`]. 0 (unknown) stays 0 so callers
+/// keep treating it as "no constraint".
+fn with_safety_margin(estimated: usize) -> usize {
+    if estimated == 0 {
+        return 0;
+    }
+    estimated + estimated * CTX_SAFETY_PCT / 100
+}
+
 /// Estimate input tokens using cl100k_base BPE.
-/// Sums role + content tokens, adds ~4 tokens overhead per message.
+///
+/// Counts every field that actually reaches the upstream: role, content,
+/// `reasoning_content` (thinking models replay long reasoning in history),
+/// `tool_calls` (id + name + JSON arguments), `tool_call_id`, `name`, the
+/// `tools` schema block, and `tool_choice`. Skipping those undercounted real
+/// requests by ~2.5x, which made `balanced` pick a tier too small for the prompt.
 ///
 /// Returns 0 when the BPE is unavailable, which callers already treat as "unknown".
 pub(crate) fn estimate_input_tokens(request: &ChatCompletionRequest) -> usize {
     let Some(bpe) = cl100k() else { return 0 };
+    let count = |s: &str| bpe.encode_with_special_tokens(s).len();
     let mut total = 0usize;
     for msg in &request.messages {
-        total += bpe.encode_with_special_tokens(&msg.role).len();
-        if let Some(ref content) = msg.content {
-            total += bpe.encode_with_special_tokens(content).len();
-        }
+        total += count(&msg.role);
         total += 4; // overhead: role tags, separators
+        if let Some(ref content) = msg.content {
+            total += count(content);
+        }
+        if let Some(ref reasoning) = msg.reasoning_content {
+            total += count(reasoning);
+        }
+        if let Some(ref name) = msg.name {
+            total += count(name);
+        }
+        if let Some(ref tool_call_id) = msg.tool_call_id {
+            total += count(tool_call_id);
+        }
+        if let Some(ref tool_calls) = msg.tool_calls {
+            for tc in tool_calls {
+                total += count(&tc.id);
+                total += count(&tc.function.name);
+                total += count(&tc.function.arguments);
+                total += 3; // JSON wrapper: type/function braces
+            }
+        }
     }
+    // Tool schemas travel with every request and are billed as prompt tokens.
+    if let Some(ref tools) = request.tools {
+        if let Ok(serialized) = serde_json::to_string(tools) {
+            total += count(&serialized);
+            total += 8; // tools array wrapper
+        }
+    }
+    if let Some(ref tool_choice) = request.tool_choice {
+        if let Ok(serialized) = serde_json::to_string(tool_choice) {
+            total += count(&serialized);
+        }
+    }
+    // Reply primer — every OpenAI-style prompt closes with an assistant marker.
+    total += 3;
     total
 }
 
@@ -238,8 +291,12 @@ async fn compute_tier_order(
 
 /// Pure tier-ordering logic (no DB, no provider manager) so it can be unit
 /// tested. `ctxs[i]` is the context window of `tiers[i]`; 0 means unknown.
+///
+/// `estimated_tokens` is inflated by [`CTX_SAFETY_PCT`] before any comparison,
+/// because the raw BPE count under-reads real provider tokenizers.
 fn order_tiers(ctxs: &[u32], strategy: &str, estimated_tokens: usize) -> Vec<usize> {
     let mut order: Vec<usize> = (0..ctxs.len()).collect();
+    let estimated_tokens = with_safety_margin(estimated_tokens);
 
     match strategy {
         "round_robin" => {
@@ -258,9 +315,19 @@ fn order_tiers(ctxs: &[u32], strategy: &str, estimated_tokens: usize) -> Vec<usi
             }
 
             if order.is_empty() {
-                // Nothing fits. Fall back to the whole list so the request can
-                // still fail upstream with a real error instead of a bare 400.
+                // Nothing fits even after the safety margin. Keep every tier so
+                // the request can still fail upstream with a real error instead
+                // of a bare 400 — but try the largest context windows first so a
+                // hopeless small tier is the last thing we burn a roundtrip on.
                 order = (0..ctxs.len()).collect();
+                order.sort_by_key(|&i| {
+                    let c = ctxs[i];
+                    if c == 0 {
+                        (1u8, u32::MAX) // unknown ctx after known ones
+                    } else {
+                        (0u8, u32::MAX - c) // descending ctx
+                    }
+                });
             } else {
                 // Step 2 — pick the tightest fit that still holds the prompt:
                 // the smallest ctx >= estimate. Tiers sharing that ctx are
@@ -601,10 +668,117 @@ pub(crate) async fn handle_combo_request_stream(
 
 #[cfg(test)]
 mod tests {
-    use super::order_tiers;
+    use super::{estimate_input_tokens, order_tiers, with_safety_margin};
+    use crate::types::chat::{
+        ChatCompletionRequest, Message, ToolCall, ToolCallFunction, ToolDefinition, ToolFunction,
+    };
 
     // bjt-test shape: four 1M tiers + one 198K tier.
     const CTXS: &[u32] = &[1048576, 1048576, 1048576, 1048576, 198000];
+
+    fn base_request(messages: Vec<Message>) -> ChatCompletionRequest {
+        ChatCompletionRequest {
+            model: "combo/test".into(),
+            messages,
+            temperature: None,
+            max_tokens: None,
+            top_p: None,
+            stream: None,
+            stream_options: None,
+            tools: None,
+            reasoning_effort: None,
+            tool_choice: None,
+            mask: None,
+        }
+    }
+
+    fn text_msg(role: &str, content: &str) -> Message {
+        Message {
+            role: role.into(),
+            content: Some(content.into()),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    // Regression: the estimator used to count only role + content, so a history
+    // full of reasoning_content and tool_calls read as a fraction of its real
+    // size (observed 78K estimated vs 200K actual). Every field that reaches
+    // the upstream must move the number.
+    #[test]
+    fn estimate_counts_reasoning_and_tool_calls() {
+        let plain = base_request(vec![text_msg("user", "hello")]);
+        let plain_est = estimate_input_tokens(&plain);
+        assert!(plain_est > 0, "bpe must be available in tests");
+
+        // Same visible content, but with a fat reasoning block on the history.
+        let mut reasoning_msg = text_msg("assistant", "hello");
+        reasoning_msg.reasoning_content = Some("the model was thinking ".repeat(200));
+        let with_reasoning = base_request(vec![reasoning_msg]);
+        assert!(
+            estimate_input_tokens(&with_reasoning) > plain_est + 500,
+            "reasoning_content must be counted"
+        );
+
+        // Same visible content, but with a tool call carrying JSON arguments.
+        let mut tc_msg = text_msg("assistant", "hello");
+        tc_msg.tool_calls = Some(vec![ToolCall {
+            id: "call_abc".into(),
+            type_: "function".into(),
+            function: ToolCallFunction {
+                name: "search".into(),
+                arguments: format!("{{\"q\":\"{}\"}}", "x ".repeat(300)),
+            },
+        }]);
+        let with_tool_call = base_request(vec![tc_msg]);
+        assert!(
+            estimate_input_tokens(&with_tool_call) > plain_est + 300,
+            "tool_calls arguments must be counted"
+        );
+    }
+
+    // Tool schemas are billed as prompt tokens on every request.
+    #[test]
+    fn estimate_counts_tool_definitions() {
+        let plain = base_request(vec![text_msg("user", "hi")]);
+        let plain_est = estimate_input_tokens(&plain);
+
+        let mut with_tools = base_request(vec![text_msg("user", "hi")]);
+        with_tools.tools = Some(vec![ToolDefinition {
+            type_: "function".into(),
+            function: ToolFunction {
+                name: "do_thing".into(),
+                description: Some("desc ".repeat(50)),
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": { "arg": { "type": "string", "description": "x".repeat(100) } }
+                })),
+            },
+        }]);
+        assert!(
+            estimate_input_tokens(&with_tools) > plain_est + 20,
+            "tools schema must be counted"
+        );
+    }
+
+    // Safety margin: 0 stays 0 (unknown), non-zero is inflated ~30%.
+    #[test]
+    fn safety_margin_only_scales_known_estimates() {
+        assert_eq!(with_safety_margin(0), 0);
+        assert_eq!(with_safety_margin(100_000), 130_000);
+    }
+
+    // The reported bug: a ~200K prompt must not be routed to a 200K tier once
+    // the safety margin is applied (200K * 1.3 > 200K).
+    #[test]
+    fn balanced_rejects_tight_fit_after_margin() {
+        let ctxs = [200_000u32, 1_000_000];
+        let order = order_tiers(&ctxs, "balanced", 200_000);
+        assert!(!order.contains(&0), "200K tier must be dropped for a 200K estimate");
+        assert_eq!(order, vec![1], "only the 1M tier remains");
+    }
 
     #[test]
     fn balanced_prefers_smallest_ctx_that_fits() {
