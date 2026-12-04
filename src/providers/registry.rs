@@ -94,6 +94,10 @@ impl ProviderRegistry {
         register_provider!(registry, "run", crate::providers::apikey::runcomputer::provider::RunProvider::new_with_keys, db);
         // BozRouter — cloned from TokenRouter. Locks on 401 only; 403/429/5xx stay retryable.
         register_provider!(registry, "boz", crate::providers::apikey::bozrouter::provider::BozProvider::new_with_keys, db);
+        // NoMask — locks on 401 only.
+        register_provider!(registry, "nm", crate::providers::apikey::nomask::provider::NMProvider::new_with_keys, db);
+        // Megaseek — locks on 401 only.
+        register_provider!(registry, "ms", crate::providers::apikey::megaseek::provider::MSProvider::new_with_keys, db);
 
         registry
     }

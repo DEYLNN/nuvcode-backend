@@ -27,3 +27,5 @@ pub mod bajingan;
 pub mod tokenrouter;
 pub mod runcomputer;
 pub mod bozrouter;
+pub mod nomask;
+pub mod megaseek;
