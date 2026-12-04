@@ -18,7 +18,7 @@ pub struct ModelDef {
 
 pub const MODELS: &[ModelDef] = &[ModelDef {
     id: "deepseek-v4.1-flash",
-    context_length: 1000000,
+    context_length: 200000,
 }];
 
 pub fn provider_spec() -> crate::providers::spec::ProviderSpec {
