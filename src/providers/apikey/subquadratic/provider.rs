@@ -67,27 +67,118 @@ impl SubqProvider {
     }
 
     /// Build Responses API request body from chat completions request.
-    /// Translates messages → input, tools → tools, etc.
+    ///
+    /// The Responses API does NOT accept chat-completions messages verbatim:
+    /// `input` is a list of typed items, `system`/`developer` must live in
+    /// `instructions`, `tool` results become `function_call_output`, and
+    /// assistant tool calls become `function_call` items. Passing a raw
+    /// `role:"tool"` message through fails with
+    /// `input/N/role: must be equal to one of the allowed values`.
     fn build_body(&self, request: &ChatCompletionRequest, stream: bool) -> serde_json::Value {
+        use crate::types::chat::Message;
+
         let model_name = request
             .model
             .strip_prefix("subq/")
             .unwrap_or(&request.model);
 
+        let mut instructions: Vec<String> = Vec::new();
+        let mut input: Vec<serde_json::Value> = Vec::new();
+
+        let text_of = |m: &Message| m.content.clone().unwrap_or_default();
+
+        for msg in &request.messages {
+            match msg.role.as_str() {
+                "system" | "developer" => {
+                    let text = text_of(msg);
+                    if !text.is_empty() {
+                        instructions.push(text);
+                    }
+                }
+                "tool" => {
+                    // Tool result → function_call_output keyed by call id.
+                    input.push(serde_json::json!({
+                        "type": "function_call_output",
+                        "call_id": msg.tool_call_id.clone().unwrap_or_default(),
+                        "output": text_of(msg),
+                    }));
+                }
+                "assistant" => {
+                    // Emit any assistant tool calls as function_call items, then
+                    // the assistant text (if any) as an output_text message.
+                    if let Some(ref calls) = msg.tool_calls {
+                        for call in calls {
+                            input.push(serde_json::json!({
+                                "type": "function_call",
+                                "call_id": call.id,
+                                "name": call.function.name,
+                                "arguments": call.function.arguments,
+                            }));
+                        }
+                    }
+                    let text = text_of(msg);
+                    if !text.is_empty() {
+                        input.push(serde_json::json!({
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{ "type": "output_text", "text": text }],
+                        }));
+                    }
+                }
+                _ => {
+                    // user (and any unknown non-system role) → user input_text.
+                    input.push(serde_json::json!({
+                        "type": "message",
+                        "role": "user",
+                        "content": [{ "type": "input_text", "text": text_of(msg) }],
+                    }));
+                }
+            }
+        }
+
+        if input.is_empty() {
+            input.push(serde_json::json!({
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "..." }],
+            }));
+        }
+
         let mut body = serde_json::json!({
             "model": model_name,
-            "input": request.messages.iter().filter_map(|m| serde_json::to_value(m).ok()).collect::<Vec<_>>(),
+            "input": input,
             "stream": stream,
             "max_output_tokens": request.max_tokens.unwrap_or(2048),
         });
+        if !instructions.is_empty() {
+            body["instructions"] = serde_json::json!(instructions.join("\n\n"));
+        }
         if let Some(v) = request.temperature {
             body["temperature"] = serde_json::json!(v);
         }
         if let Some(v) = request.top_p {
             body["top_p"] = serde_json::json!(v);
         }
-        if let Some(ref v) = request.tools {
-            body["tools"] = serde_json::to_value(v).unwrap_or_default();
+        // Responses API expects the FLAT tool shape:
+        //   { type:"function", name, description, parameters }
+        // (chat completions wraps in { function: {…} }).
+        if let Some(ref tools) = request.tools {
+            let flat: Vec<serde_json::Value> = tools
+                .iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "type": "function",
+                        "name": t.function.name,
+                        "description": t.function.description.clone().unwrap_or_default(),
+                        "parameters": t.function.parameters.clone().unwrap_or_else(|| {
+                            serde_json::json!({ "type": "object", "properties": {} })
+                        }),
+                    })
+                })
+                .collect();
+            if !flat.is_empty() {
+                body["tools"] = serde_json::Value::Array(flat);
+            }
         }
         if let Some(ref v) = request.tool_choice {
             body["tool_choice"] = v.clone();
