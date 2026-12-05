@@ -29,7 +29,7 @@ pub fn provider_spec() -> crate::providers::spec::ProviderSpec {
         category: CATEGORY,
         base_url: BASE_URL,
         validate_url: VALIDATE_URL,
-        compatible_api: "openai-responses",
+        compatible_api: "openai-chat",
         supports_streaming: true,
         supports_tools: true,
         supports_vision: true,

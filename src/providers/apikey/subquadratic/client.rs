@@ -11,6 +11,12 @@ use serde_json::Value;
 use super::auth::SubqCredential;
 use super::constants;
 
+/// Subquadratic OpenAI-compatible client.
+///
+/// The upstream exposes a standard OpenAI `/v1/chat/completions` endpoint
+/// (verified 2026-12), so no Responses-API translation is needed: the request
+/// body is chat-completions as-is and the response parses like any OpenAI
+/// provider. (Reasoning may arrive as `reasoning_content` or `reasoning`.)
 pub struct SubqClient {
     http: Client,
 }
@@ -38,15 +44,12 @@ impl SubqClient {
             .header("User-Agent", constants::USER_AGENT)
     }
 
-    /// Non-streaming request via `/v1/responses` (OpenAI Responses API).
-    /// Translates chat completions request → responses request, then
-    /// responses response → chat completions response.
     pub async fn send_collect(
         &self,
         body: Value,
         cred: &SubqCredential,
     ) -> Result<ChatCompletionResponse, GatewayError> {
-        let url = format!("{}/responses", constants::BASE_URL);
+        let url = format!("{}/chat/completions", constants::BASE_URL);
         let response = self
             .headers(self.http.post(&url), cred)
             .json(&body)
@@ -70,94 +73,34 @@ impl SubqClient {
             .await
             .map_err(|e| GatewayError::ProviderError(format!("Subq parse: {}", e)))?;
 
-        // Extract assistant text from output[].content[].text where type == "message"
-        let content = json
-            .get("output")
-            .and_then(|o| o.as_array())
-            .and_then(|arr| {
-                arr.iter().find_map(|item| {
-                    if item.get("type").and_then(|t| t.as_str()) == Some("message") {
-                        item.get("content")
-                            .and_then(|c| c.as_array())
-                            .and_then(|content_arr| {
-                                content_arr.iter().find_map(|c_item| {
-                                    if c_item.get("type").and_then(|t| t.as_str())
-                                        == Some("output_text")
-                                    {
-                                        c_item.get("text").and_then(|t| t.as_str()).map(String::from)
-                                    } else {
-                                        None
-                                    }
-                                })
-                            })
-                    } else {
-                        None
-                    }
-                })
-            });
+        let choice = json
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|arr| arr.first())
+            .cloned()
+            .unwrap_or_default();
 
-        // Extract tool calls from output[] where type == "function_call"
-        let tool_calls: Option<Vec<ToolCall>> = json
-            .get("output")
-            .and_then(|o| o.as_array())
-            .and_then(|arr| {
-                let calls: Vec<ToolCall> = arr
-                    .iter()
-                    .filter_map(|item| {
-                        if item.get("type").and_then(|t| t.as_str()) == Some("function_call") {
-                            let id = item
-                                .get("call_id")
-                                .and_then(|v| v.as_str())
-                                .or_else(|| item.get("id").and_then(|v| v.as_str()))
-                                .unwrap_or("call")
-                                .to_string();
-                            let name = item
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            let arguments = item
-                                .get("arguments")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("{}")
-                                .to_string();
-                            Some(ToolCall {
-                                id,
-                                type_: "function".to_string(),
-                                function: crate::types::chat::ToolCallFunction {
-                                    name,
-                                    arguments,
-                                },
-                            })
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                if calls.is_empty() { None } else { Some(calls) }
-            });
+        let message = choice.get("message").cloned().unwrap_or_default();
+        let content = message
+            .get("content")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty());
+        let reasoning_content = message
+            .get("reasoning_content")
+            .or_else(|| message.get("reasoning"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty());
 
-        // Map usage: input_tokens → prompt_tokens, output_tokens → completion_tokens
         let usage = json.get("usage").map(|u| Usage {
-            prompt_tokens: u
-                .get("input_tokens")
-                .and_then(|n| n.as_u64())
-                .unwrap_or(0) as u32,
+            prompt_tokens: u.get("prompt_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
             completion_tokens: u
-                .get("output_tokens")
+                .get("completion_tokens")
                 .and_then(|n| n.as_u64())
                 .unwrap_or(0) as u32,
-            total_tokens: u
-                .get("total_tokens")
-                .and_then(|n| n.as_u64())
-                .unwrap_or(0) as u32,
+            total_tokens: u.get("total_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
         });
-
-        let finish_reason = if tool_calls.is_some() {
-            "tool_calls"
-        } else {
-            "stop"
-        };
 
         Ok(ChatCompletionResponse {
             id: json
@@ -177,12 +120,18 @@ impl SubqClient {
                 message: Message {
                     role: "assistant".to_string(),
                     content,
-                    tool_calls,
+                    tool_calls: message
+                        .get("tool_calls")
+                        .and_then(|v| serde_json::from_value::<Vec<ToolCall>>(v.clone()).ok()),
                     tool_call_id: None,
                     name: None,
-                    reasoning_content: None,
+                    reasoning_content,
                 },
-                finish_reason: Some(finish_reason.to_string()),
+                finish_reason: choice
+                    .get("finish_reason")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .or(Some("stop".to_string())),
             }],
             usage: usage.or(Some(Usage {
                 prompt_tokens: 0,
@@ -192,14 +141,12 @@ impl SubqClient {
         })
     }
 
-    /// Streaming request via `/v1/responses` (OpenAI Responses API).
-    /// Parses SSE events and translates to chat completion chunks.
     pub async fn send_stream(
         &self,
         body: Value,
         cred: &SubqCredential,
     ) -> Result<BoxStream<'static, Result<ChatCompletionChunk, GatewayError>>, GatewayError> {
-        let url = format!("{}/responses", constants::BASE_URL);
+        let url = format!("{}/chat/completions", constants::BASE_URL);
         let response = self
             .headers(self.http.post(&url), cred)
             .json(&body)
@@ -240,121 +187,124 @@ impl SubqClient {
                 let Some(maybe_bytes) = next else { break };
                 let bytes = maybe_bytes.map_err(|e| GatewayError::ProviderError(format!("Subq stream read: {}", e)))?;
                 buffer.push_str(&String::from_utf8_lossy(&bytes));
-                // Responses API SSE format: "event: <type>\ndata: {json}\n\n"
                 while let Some(frame_end) = buffer.find("\n\n") {
                     let frame = buffer[..frame_end].to_string();
                     buffer = buffer[frame_end + 2..].to_string();
-                    let mut event_type: Option<String> = None;
-                    let mut data_str: Option<String> = None;
                     for line in frame.lines() {
-                        let line = line.trim();
-                        if let Some(ev) = line.strip_prefix("event:") {
-                            event_type = Some(ev.trim().to_string());
-                        } else if let Some(data) = line.strip_prefix("data:") {
-                            data_str = Some(data.trim().to_string());
-                        }
-                    }
-                    let Some(data_str) = data_str else { continue };
-                    if data_str.is_empty() || data_str == "[DONE]" { continue; }
-                    let Ok(v) = serde_json::from_str::<Value>(&data_str) else { continue };
-                    let ev_type = event_type.as_deref().or_else(|| {
-                        v.get("type").and_then(|t| t.as_str())
-                    });
-
-                    match ev_type {
-                        Some("response.output_text.delta") => {
-                            if let Some(delta_text) = v.get("delta").and_then(|d| d.as_str()) {
-                                yield ChatCompletionChunk {
-                                    id: format!("chatcmpl-subq-{}", chrono::Utc::now().timestamp()),
-                                    object: "chat.completion.chunk".to_string(),
-                                    created: chrono::Utc::now().timestamp() as u64,
-                                    model: model.to_string(),
-                                    choices: vec![ChunkChoice {
-                                        index: 0,
-                                        delta: Delta {
-                                            role: None,
-                                            content: Some(delta_text.to_string()),
-                                            reasoning_content: None,
-                                            tool_calls: None,
-                                        },
-                                        finish_reason: None,
-                                    }],
-                                    usage: None,
-                                };
+                        let Some(data) = line.trim().strip_prefix("data:") else { continue };
+                        let data = data.trim();
+                        if data.is_empty() || data == "[DONE]" { continue; }
+                        if let Ok(v) = serde_json::from_str::<Value>(data) {
+                            if let Some(chunk) = Self::parse_chunk(&v, &model, &mut collected_usage) {
+                                yield chunk;
                             }
-                        }
-                        Some("response.function_call_arguments.delta") => {
-                            // Stream tool call argument deltas
-                            if let Some(delta_args) = v.get("delta").and_then(|d| d.as_str()) {
-                                let call_id = v.get("call_id").and_then(|c| c.as_str())
-                                    .or_else(|| v.get("item_id").and_then(|c| c.as_str()))
-                                    .unwrap_or("call").to_string();
-                                let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
-                                yield ChatCompletionChunk {
-                                    id: format!("chatcmpl-subq-{}", chrono::Utc::now().timestamp()),
-                                    object: "chat.completion.chunk".to_string(),
-                                    created: chrono::Utc::now().timestamp() as u64,
-                                    model: model.to_string(),
-                                    choices: vec![ChunkChoice {
-                                        index: 0,
-                                        delta: Delta {
-                                            role: None,
-                                            content: None,
-                                            reasoning_content: None,
-                                            tool_calls: Some(vec![crate::types::chat::ChunkToolCall {
-                                                index: 0,
-                                                id: Some(call_id),
-                                                type_: Some("function".to_string()),
-                                                function: Some(crate::types::chat::ChunkToolCallFunction {
-                                                    name: if name.is_empty() { None } else { Some(name) },
-                                                    arguments: Some(delta_args.to_string()),
-                                                }),
-                                            }]),
-                                        },
-                                        finish_reason: None,
-                                    }],
-                                    usage: None,
-                                };
-                            }
-                        }
-                        Some("response.completed") => {
-                            // Extract usage from the full response object
-                            if let Some(resp) = v.get("response") {
-                                if let Some(u) = resp.get("usage") {
-                                    collected_usage = Some(Usage {
-                                        prompt_tokens: u.get("input_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
-                                        completion_tokens: u.get("output_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
-                                        total_tokens: u.get("total_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
-                                    });
-                                }
-                            }
-                            let final_usage = collected_usage.take();
-                            yield ChatCompletionChunk {
-                                id: format!("chatcmpl-subq-{}", chrono::Utc::now().timestamp()),
-                                object: "chat.completion.chunk".to_string(),
-                                created: chrono::Utc::now().timestamp() as u64,
-                                model: model.to_string(),
-                                choices: vec![ChunkChoice {
-                                    index: 0,
-                                    delta: Delta {
-                                        role: None,
-                                        content: None,
-                                        reasoning_content: None,
-                                        tool_calls: None,
-                                    },
-                                    finish_reason: Some("stop".to_string()),
-                                }],
-                                usage: final_usage,
-                            };
-                        }
-                        _ => {
-                            // Ignore: response.created, response.in_progress,
-                            // response.output_item.added/done, reasoning events, etc.
                         }
                     }
                 }
             }
+            // Terminal usage chunk so usage tracking persists token counts.
+            if let Some(u) = collected_usage.take() {
+                yield ChatCompletionChunk {
+                    id: format!("chatcmpl-subq-{}", chrono::Utc::now().timestamp()),
+                    object: "chat.completion.chunk".to_string(),
+                    created: chrono::Utc::now().timestamp() as u64,
+                    model: model.to_string(),
+                    choices: vec![],
+                    usage: Some(u),
+                };
+            }
         };
         Ok(parsed.boxed())
+    }
+
+    fn parse_chunk(
+        v: &Value,
+        model: &str,
+        usage: &mut Option<Usage>,
+    ) -> Option<ChatCompletionChunk> {
+        let choices = v
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if choices.is_empty() {
+            if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
+                *usage = Some(Usage {
+                    prompt_tokens: u.get("prompt_tokens").and_then(|n| n.as_u64()).unwrap_or(0)
+                        as u32,
+                    completion_tokens: u
+                        .get("completion_tokens")
+                        .and_then(|n| n.as_u64())
+                        .unwrap_or(0) as u32,
+                    total_tokens: u.get("total_tokens").and_then(|n| n.as_u64()).unwrap_or(0)
+                        as u32,
+                });
+            }
+            return None;
+        }
+        let choice = &choices[0];
+        let idx = choice.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as u32;
+        let delta = choice.get("delta").cloned().unwrap_or_default();
+
+        let content = delta
+            .get("content")
+            .and_then(|c| c.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty());
+        let reasoning_content = delta
+            .get("reasoning_content")
+            .or_else(|| delta.get("reasoning"))
+            .and_then(|c| c.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty());
+        let finish = choice
+            .get("finish_reason")
+            .and_then(|f| f.as_str())
+            .map(|s| s.to_string());
+
+        let tool_calls = delta.get("tool_calls").and_then(|tc| {
+            serde_json::from_value::<Vec<crate::types::chat::ChunkToolCall>>(tc.clone()).ok()
+        });
+
+        if usage.is_none() {
+            if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
+                *usage = Some(Usage {
+                    prompt_tokens: u.get("prompt_tokens").and_then(|n| n.as_u64()).unwrap_or(0)
+                        as u32,
+                    completion_tokens: u
+                        .get("completion_tokens")
+                        .and_then(|n| n.as_u64())
+                        .unwrap_or(0) as u32,
+                    total_tokens: u.get("total_tokens").and_then(|n| n.as_u64()).unwrap_or(0)
+                        as u32,
+                });
+            }
+        }
+
+        let has_content = content.is_some();
+        let has_finish = finish.is_some();
+        let has_tool_calls = tool_calls.is_some();
+        let has_reasoning = reasoning_content.is_some();
+        if !has_content && !has_finish && !has_tool_calls && !has_reasoning {
+            return None;
+        }
+
+        Some(ChatCompletionChunk {
+            id: format!("chatcmpl-subq-{}", chrono::Utc::now().timestamp()),
+            object: "chat.completion.chunk".to_string(),
+            created: chrono::Utc::now().timestamp() as u64,
+            model: model.to_string(),
+            choices: vec![ChunkChoice {
+                index: idx,
+                delta: Delta {
+                    role: None,
+                    content,
+                    reasoning_content,
+                    tool_calls,
+                },
+                finish_reason: finish,
+            }],
+            usage: usage.clone(),
+        })
     }
 }
