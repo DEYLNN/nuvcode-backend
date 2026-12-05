@@ -49,8 +49,39 @@ impl BrnaProvider {
         };
         Self {
             metadata,
-            keys: KeyManager::new_with_pool(keys, constants::PROVIDER_ID, Some((*db).clone())),
+            keys: KeyManager::new_with_pool(keys, constants::PROVIDER_ID, Some((*db).clone()))
+                .with_rpm(constants::brna_rpm()),
             client: BrnaClient::new(),
+        }
+    }
+
+    /// Acquire a key, PAUSING (not failing) when every key is over its RPM cap.
+    /// Baruna's upstream RPM is a hard error, so we absorb the burst locally by
+    /// waiting for the sliding window to free a slot before touching upstream.
+    /// Waits up to ~12s (6 × 2s); only then surfaces 429 if the pool is still
+    /// saturated.
+    async fn acquire_key(&self, excluded: &[String]) -> Result<ApiKey, GatewayError> {
+        const WAIT_TRIES: u32 = 6;
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+        let mut waits = 0u32;
+        loop {
+            match self.keys.next_excluding(None, excluded) {
+                Ok(key) => return Ok(key),
+                Err(e @ GatewayError::AllKeysRateLimited(_)) => {
+                    if waits >= WAIT_TRIES {
+                        return Err(e);
+                    }
+                    waits += 1;
+                    tracing::info!(
+                        "BRNA: all keys over RPM cap, pausing {}s (try {}/{})",
+                        WAIT.as_secs(),
+                        waits,
+                        WAIT_TRIES
+                    );
+                    tokio::time::sleep(WAIT).await;
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
 
@@ -116,9 +147,15 @@ impl Provider for BrnaProvider {
         let total = self.keys.total_count();
         let mut last_attempted_key_id: Option<String> = None;
         for _ in 0..total {
-            let key = match self.keys.next_excluding(None, &excluded) {
-                Ok(key) => key,
-                Err(_) => break,
+            let key = match self.acquire_key(&excluded).await {
+                Ok(k) => k,
+                Err(e) => {
+                    if last_attempted_key_id.is_none() {
+                        return Err(e);
+                    }
+                    last_error = Some(e.to_string());
+                    break;
+                }
             };
             let key_id = key.id.clone();
             last_attempted_key_id = Some(key_id.clone());
@@ -186,9 +223,15 @@ impl Provider for BrnaProvider {
             ));
         }
         for _ in 0..total {
-            let key = match self.keys.next_excluding(None, &excluded) {
-                Ok(key) => key,
-                Err(_) => break,
+            let key = match self.acquire_key(&excluded).await {
+                Ok(k) => k,
+                Err(e) => {
+                    if last_attempted_key_id.is_none() {
+                        return Err(e);
+                    }
+                    last_error = Some(e.to_string());
+                    break;
+                }
             };
             let key_id = key.id.clone();
             last_attempted_key_id = Some(key_id.clone());

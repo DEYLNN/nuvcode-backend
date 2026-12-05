@@ -10,6 +10,17 @@ pub const STREAM_FIRST_CHUNK_TIMEOUT_SECS: u64 = 200;
 pub const STREAM_STALL_TIMEOUT_SECS: u64 = 360;
 pub const USER_AGENT: &str = "nuvcode/1.0";
 
+/// Per-key requests-per-minute cap for Baruna, from `NUV_BRNA_RPM` (default 45).
+/// When a key would exceed this in the last 60s, the provider pauses (waits for
+/// the sliding window to free a slot) instead of hitting the upstream RPM error.
+/// `NUV_BRNA_RPM=0` disables.
+pub fn brna_rpm() -> u32 {
+    std::env::var("NUV_BRNA_RPM")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(45)
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelDef {
     pub id: &'static str,

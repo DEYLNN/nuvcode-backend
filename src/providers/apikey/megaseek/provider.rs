@@ -14,19 +14,29 @@ use crate::types::provider::ProviderMetadata;
 
 use super::auth::MSCredential;
 use super::client::MSClient;
+use super::concurrency::{ConcurrencyGuard, ConcurrencyTracker};
 use super::constants;
 
-/// Megaseek provider — only locks keys on 401 (dead credential).
-/// All other statuses (400/402/403/404/429/5xx) leave the key available.
+/// Megaseek provider — only locks keys on 401 (dead credential). All other
+/// statuses (400/402/403/404/429/5xx) leave the key available.
+///
+/// Locally throttled on two axes to stay under the upstream per-account budget:
+/// - RPM (default 10/key) via KeyManager's sliding window;
+/// - concurrency (default 3 in-flight/key) via ConcurrencyTracker.
 pub struct MSProvider {
     metadata: ProviderMetadata,
     keys: KeyManager,
     client: MSClient,
+    concurrency: ConcurrencyTracker,
 }
 
 fn is_key_error(status: Option<u16>) -> bool {
     matches!(status, Some(401))
 }
+
+/// How many short waits before giving up when every key is over RPM.
+const RPM_WAIT_TRIES: u32 = 3;
+const RPM_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl MSProvider {
     pub fn new_with_keys(keys: Vec<ApiKey>, db: Arc<PgPool>) -> Self {
@@ -49,8 +59,49 @@ impl MSProvider {
         };
         Self {
             metadata,
-            keys: KeyManager::new_with_pool(keys, constants::PROVIDER_ID, Some((*db).clone())),
+            keys: KeyManager::new_with_pool(keys, constants::PROVIDER_ID, Some((*db).clone()))
+                .with_rpm(constants::ms_rpm()),
             client: MSClient::new(),
+            concurrency: ConcurrencyTracker::new(constants::ms_concurrency()),
+        }
+    }
+
+    /// Acquire a key that is both under its RPM cap and has a free concurrency
+    /// slot, returning the concurrency guard alongside the key. Waits briefly
+    /// (RPM_WAIT_TRIES × RPM_WAIT) when the pool is momentarily saturated, then
+    /// surfaces 429 if still saturated.
+    async fn acquire_key(
+        &self,
+        excluded: &[String],
+    ) -> Result<(ApiKey, ConcurrencyGuard), GatewayError> {
+        let mut waits = 0u32;
+        let mut skip: Vec<String> = excluded.to_vec();
+        loop {
+            match self.keys.next_excluding(None, &skip) {
+                Ok(key) => match self.concurrency.try_acquire(&key.id) {
+                    Some(guard) => return Ok((key, guard)),
+                    None => {
+                        // Key has a free RPM slot but no concurrency slot —
+                        // exclude it this round and try another key.
+                        skip.push(key.id.clone());
+                        continue;
+                    }
+                },
+                Err(e @ GatewayError::AllKeysRateLimited(_)) => {
+                    if waits >= RPM_WAIT_TRIES {
+                        return Err(e);
+                    }
+                    waits += 1;
+                    tracing::info!(
+                        "MS: all keys over RPM cap, waiting {}s (try {}/{})",
+                        RPM_WAIT.as_secs(),
+                        waits,
+                        RPM_WAIT_TRIES
+                    );
+                    tokio::time::sleep(RPM_WAIT).await;
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
 
@@ -116,9 +167,15 @@ impl Provider for MSProvider {
         let total = self.keys.total_count();
         let mut last_attempted_key_id: Option<String> = None;
         for _ in 0..total {
-            let key = match self.keys.next_excluding(None, &excluded) {
-                Ok(key) => key,
-                Err(_) => break,
+            let (key, _conc_guard) = match self.acquire_key(&excluded).await {
+                Ok(k) => k,
+                Err(e) => {
+                    if last_attempted_key_id.is_none() {
+                        return Err(e);
+                    }
+                    last_error = Some(e.to_string());
+                    break;
+                }
             };
             let key_id = key.id.clone();
             last_attempted_key_id = Some(key_id.clone());
@@ -186,9 +243,15 @@ impl Provider for MSProvider {
             ));
         }
         for _ in 0..total {
-            let key = match self.keys.next_excluding(None, &excluded) {
-                Ok(key) => key,
-                Err(_) => break,
+            let (key, _conc_guard) = match self.acquire_key(&excluded).await {
+                Ok(k) => k,
+                Err(e) => {
+                    if last_attempted_key_id.is_none() {
+                        return Err(e);
+                    }
+                    last_error = Some(e.to_string());
+                    break;
+                }
             };
             let key_id = key.id.clone();
             last_attempted_key_id = Some(key_id.clone());
