@@ -71,11 +71,19 @@ impl SubqProvider {
     /// The Responses API does NOT accept chat-completions messages verbatim:
     /// `input` is a list of typed items, `system`/`developer` must live in
     /// `instructions`, `tool` results become `function_call_output`, and
-    /// assistant tool calls become `function_call` items. Passing a raw
-    /// `role:"tool"` message through fails with
-    /// `input/N/role: must be equal to one of the allowed values`.
+    /// assistant tool calls become `function_call` items.
+    ///
+    /// Two hard rules the upstream enforces, which a raw pass-through violates:
+    /// - a raw `role:"tool"` item fails `input/N/role: must be equal to …`;
+    /// - every `function_call` MUST be paired with a `function_call_output`
+    ///   (`Missing function_call_output for call_id '…'`). So the pairing is
+    ///   strict: we only emit a `function_call` whose call_id has a matching
+    ///   `tool` message, and only emit a `function_call_output` for a call we
+    ///   actually emitted. Orphans on either side are dropped, which keeps the
+    ///   input well-formed even when the client history is incomplete.
     fn build_body(&self, request: &ChatCompletionRequest, stream: bool) -> serde_json::Value {
         use crate::types::chat::Message;
+        use std::collections::HashSet;
 
         let model_name = request
             .model
@@ -83,6 +91,20 @@ impl SubqProvider {
             .unwrap_or(&request.model);
 
         let mut instructions: Vec<String> = Vec::new();
+
+        // call_ids that have a tool result present in this request.
+        let result_ids: HashSet<&str> = request
+            .messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        // call_ids we actually emit as `function_call` (paired ones only).
+        let mut emitted_calls: HashSet<String> = HashSet::new();
+        // call_ids already emitted as `function_call_output` (dedupe repeats).
+        let mut emitted_outputs: HashSet<String> = HashSet::new();
         let mut input: Vec<serde_json::Value> = Vec::new();
 
         let text_of = |m: &Message| m.content.clone().unwrap_or_default();
@@ -96,18 +118,31 @@ impl SubqProvider {
                     }
                 }
                 "tool" => {
-                    // Tool result → function_call_output keyed by call id.
+                    // Only emit outputs for calls that were (or will be) emitted.
+                    let cid = msg.tool_call_id.clone().unwrap_or_default();
+                    if cid.is_empty() || !result_ids.contains(cid.as_str()) {
+                        continue;
+                    }
+                    // One output per call_id — a repeated tool message would
+                    // otherwise produce two outputs for the same call.
+                    if !emitted_outputs.insert(cid.clone()) {
+                        continue;
+                    }
                     input.push(serde_json::json!({
                         "type": "function_call_output",
-                        "call_id": msg.tool_call_id.clone().unwrap_or_default(),
+                        "call_id": cid,
                         "output": text_of(msg),
                     }));
                 }
                 "assistant" => {
-                    // Emit any assistant tool calls as function_call items, then
-                    // the assistant text (if any) as an output_text message.
+                    // Emit tool calls ONLY when their output exists, so no
+                    // function_call is ever left without a paired output.
                     if let Some(ref calls) = msg.tool_calls {
                         for call in calls {
+                            if !result_ids.contains(call.id.as_str()) {
+                                continue; // orphan call — skip to keep pairing valid
+                            }
+                            emitted_calls.insert(call.id.clone());
                             input.push(serde_json::json!({
                                 "type": "function_call",
                                 "call_id": call.id,
@@ -126,7 +161,6 @@ impl SubqProvider {
                     }
                 }
                 _ => {
-                    // user (and any unknown non-system role) → user input_text.
                     input.push(serde_json::json!({
                         "type": "message",
                         "role": "user",
@@ -135,6 +169,17 @@ impl SubqProvider {
                 }
             }
         }
+
+        // Drop any function_call_output whose function_call was not emitted
+        // (e.g. a tool result with no preceding assistant call in this history).
+        input.retain(|item| {
+            item.get("type").and_then(|t| t.as_str()) != Some("function_call_output")
+                || item
+                    .get("call_id")
+                    .and_then(|c| c.as_str())
+                    .map(|c| emitted_calls.contains(c))
+                    .unwrap_or(false)
+        });
 
         if input.is_empty() {
             input.push(serde_json::json!({
