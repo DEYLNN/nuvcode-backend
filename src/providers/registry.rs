@@ -102,6 +102,10 @@ impl ProviderRegistry {
         register_provider!(registry, "subq", crate::providers::apikey::subquadratic::provider::SubqProvider::new_with_keys, db);
         // Baruna Dev — cloned from threerouter; locks on 401 only.
         register_provider!(registry, "brna", crate::providers::apikey::baruna::provider::BrnaProvider::new_with_keys, db);
+        // ClaudePeak — cloned from baruna; locks on 401 only.
+        register_provider!(registry, "clp", crate::providers::apikey::claudepeak::provider::ClpProvider::new_with_keys, db);
+        // freepi — cloned from tokenrouter; locks on 401 only.
+        register_provider!(registry, "frp", crate::providers::apikey::freepi::provider::FrpProvider::new_with_keys, db);
 
         registry
     }
