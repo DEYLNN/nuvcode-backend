@@ -86,21 +86,16 @@ impl SubqProvider {
             "stream": stream,
             "max_tokens": request.max_tokens.unwrap_or(2048),
         });
-        if let Some(v) = request.temperature {
-            body["temperature"] = serde_json::json!(v);
-        }
-        if let Some(v) = request.top_p {
-            body["top_p"] = serde_json::json!(v);
-        }
+        // Subquadratic is a reasoning model: upstream rejects temperature,
+        // top_p and reasoning_effort ("temperature must be 1"). Drop them all.
+        let _ = (request.temperature.is_some(), request.top_p.is_some(), request.reasoning_effort.is_some());
         if let Some(ref v) = request.tools {
             body["tools"] = serde_json::to_value(v).unwrap_or_default();
         }
         if let Some(ref v) = request.tool_choice {
             body["tool_choice"] = v.clone();
         }
-        if let Some(ref v) = request.reasoning_effort {
-            body["reasoning_effort"] = serde_json::json!(v);
-        }
+        // reasoning_effort dropped — upstream rejects unsupported params.
         if stream {
             body["stream_options"] = serde_json::json!({"include_usage": true});
         } else if let Some(ref v) = request.stream_options {
