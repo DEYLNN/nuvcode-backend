@@ -50,6 +50,9 @@ pub enum GatewayError {
     #[error("Token limit reached: {used}/{max} tokens used")]
     TokenLimitExceeded { used: i64, max: i64 },
 
+    #[error("All keys for provider `{0}` are busy: every key is at its concurrency limit. Try again shortly.")]
+    AllKeysBusy(String),
+
     // ---- 502/503/504 (Upstream issues) ----
     #[error("Upstream HTTP {status}: {body}")]
     ProviderHttpError { status: u16, body: String, provider: String, key_id: Option<String> },
@@ -90,6 +93,7 @@ impl GatewayError {
             // 429
             Self::AllKeysRateLimited(_) => (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "all_keys_rate_limited"),
             Self::TokenLimitExceeded { .. } => (StatusCode::TOO_MANY_REQUESTS, "token_limit_error", "token_limit_exceeded"),
+            Self::AllKeysBusy(_) => (StatusCode::SERVICE_UNAVAILABLE, "service_unavailable_error", "all_keys_busy"),
 
             // 502/503/504
             Self::ProviderHttpError { status, .. } => (
@@ -131,6 +135,7 @@ impl GatewayError {
             Self::ProviderError(_) => Some(502),
             Self::AllKeysRateLimited(_) => Some(429),
             Self::TokenLimitExceeded { .. } => Some(429),
+            Self::AllKeysBusy(_) => Some(503),
             Self::InvalidModelFormat(_) | Self::MissingField(_) | Self::InvalidJsonBody(_) | Self::EmptyMessages => Some(400),
             Self::MissingAuthHeader | Self::InvalidApiKey => Some(401),
             Self::ProviderDisabled(_) => Some(403),
@@ -191,6 +196,10 @@ impl IntoResponse for GatewayError {
             Self::NoAvailableKeys(p) => {
                 (format!("All keys for provider `{}` are exhausted or invalid.", p), code_prefix.to_string(),
                  Some(format!("Add active keys in /admin/providers/{}", p)))
+            }
+            Self::AllKeysBusy(p) => {
+                (format!("All keys for provider `{}` are at their concurrency limit.", p), code_prefix.to_string(),
+                 Some(format!("Retry shortly or raise NUV_BRNA_CONCURRENCY / add keys in /admin/providers/{}", p)))
             }
             Self::ProviderDisabled(p) => {
                 (format!("Provider `{}` is disabled. Enable it in /admin/settings", p), code_prefix.to_string(), None)

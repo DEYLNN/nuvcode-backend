@@ -272,6 +272,82 @@ impl KeyManager {
         ))
     }
 
+    /// Non-consuming probe: which keys could serve a request right now?
+    ///
+    /// A key qualifies when it is active, not account-locked, not in
+    /// `exclude_ids`, and still under its per-minute cap. **Does not consume an
+    /// RPM slot** — callers must follow up with [`Self::commit_pick`] on the key
+    /// they actually use. This exists so a provider can look at the whole pool
+    /// (e.g. to pick a key that also has a free concurrency slot) without
+    /// burning its request budget on keys it never dials.
+    pub fn available_key_ids(&self, exclude_ids: &[String]) -> Vec<String> {
+        let now = Instant::now();
+        self.gc(now);
+        let states = self.states.lock().unwrap_or_else(|p| p.into_inner());
+        states
+            .iter()
+            .filter(|ks| {
+                if !ks.key.is_active {
+                    return false;
+                }
+                if exclude_ids.contains(&ks.key.id) {
+                    return false;
+                }
+                if ks.is_locked(now) {
+                    return false;
+                }
+                if self.config.rpm > 0 {
+                    let used = ks
+                        .recent_picks
+                        .iter()
+                        .filter(|t| now.duration_since(**t) < RPM_WINDOW)
+                        .count() as u32;
+                    if used >= self.config.rpm {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(|ks| ks.key.id.clone())
+            .collect()
+    }
+
+    /// Consume an RPM slot for `key_id` and return the key.
+    ///
+    /// The window is re-checked atomically under the lock, so two concurrent
+    /// callers cannot both slip past the last free slot. Slots are charged HERE
+    /// — at the moment a key is actually dialled upstream — not during a probe,
+    /// so a request that never reached upstream costs no budget.
+    pub fn commit_pick(&self, key_id: &str) -> Result<ApiKey, GatewayError> {
+        let now = Instant::now();
+        let mut states = self.states.lock().unwrap_or_else(|p| p.into_inner());
+        let ks = states
+            .iter_mut()
+            .find(|s| s.key.id == key_id)
+            .ok_or_else(|| GatewayError::NoAvailableKeys("Selected key disappeared".into()))?;
+
+        if !ks.key.is_active || ks.is_locked(now) {
+            return Err(GatewayError::NoAvailableKeys(
+                "Key locked or deactivated".into(),
+            ));
+        }
+
+        if self.config.rpm > 0 {
+            ks.recent_picks.retain(|t| now.duration_since(*t) < RPM_WINDOW);
+            if ks.recent_picks.len() as u32 >= self.config.rpm {
+                return Err(GatewayError::AllKeysRateLimited(
+                    "Key hit its per-minute request cap".into(),
+                ));
+            }
+            ks.recent_picks.push_back(now);
+        }
+
+        ks.last_used_at = Some(now);
+        ks.consecutive_use_count += 1;
+        let key = ks.key.clone();
+        Ok(key)
+    }
+
     /// Mark success on a key: unlock, reset backoff, reset consecutive count.
     /// Also persists the recovery to DB so the key appears active after restart.
     pub fn mark_success(&self, key_id: &str) {
@@ -550,5 +626,45 @@ mod rpm_tests {
         for _ in 0..100 {
             assert!(km.next_excluding(None, &[]).is_ok());
         }
+    }
+
+    // Probing the pool must NOT consume RPM budget — a key that is looked at
+    // and then skipped (no concurrency slot) must still have its full quota.
+    #[test]
+    fn available_key_ids_does_not_consume_rpm() {
+        let km = KeyManager::new(vec![mk_key(0)], "sop").with_rpm(1);
+        for _ in 0..10 {
+            let ids = km.available_key_ids(&[]);
+            assert_eq!(ids, vec!["k0".to_string()], "probe keeps the key eligible");
+        }
+        assert!(km.commit_pick("k0").is_ok(), "first dial charges quota");
+        assert!(
+            km.available_key_ids(&[]).is_empty(),
+            "after the dial the key is at its cap"
+        );
+        assert!(
+            matches!(
+                km.commit_pick("k0"),
+                Err(GatewayError::AllKeysRateLimited(_))
+            ),
+            "second dial in the same minute is refused"
+        );
+    }
+
+    // commit_pick respects exclusion and lock state; rpm=0 never caps.
+    #[test]
+    fn commit_pick_handles_locks_and_unlimited() {
+        let km = KeyManager::new(vec![mk_key(0), mk_key(1)], "sop").with_rpm(0);
+        let ids = km.available_key_ids(&["k0".to_string()]);
+        assert_eq!(ids, vec!["k1".to_string()], "excluded key not offered");
+        for _ in 0..100 {
+            assert!(km.commit_pick("k1").is_ok(), "rpm=0 never caps");
+        }
+        km.lock_key("k1", 401, "dead".into());
+        assert!(
+            !km.available_key_ids(&[]).contains(&"k1".to_string()),
+            "locked key disappears from availability"
+        );
+        assert!(km.commit_pick("k1").is_err(), "locked key cannot be dialled");
     }
 }

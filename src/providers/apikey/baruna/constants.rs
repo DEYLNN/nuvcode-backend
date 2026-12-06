@@ -21,6 +21,58 @@ pub fn brna_rpm() -> u32 {
         .unwrap_or(45)
 }
 
+/// Per-key cap on *simultaneous* in-flight requests, from
+/// `NUV_BRNA_CONCURRENCY` (default 3). Baruna answers a request that exceeds
+/// this with `429 {"error":{"code":"capacity_exhausted"}}` — a concurrency
+/// limit, not a per-minute budget, which is why the RPM window alone did not
+/// prevent the 429s. `NUV_BRNA_CONCURRENCY=0` disables the cap.
+pub fn brna_concurrency() -> usize {
+    std::env::var("NUV_BRNA_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(3)
+}
+
+/// How many times a single request retries after an upstream 429 whose body
+/// says `capacity_exhausted`, from `NUV_BRNA_429_RETRIES` (default 3).
+pub fn brna_429_retries() -> u32 {
+    std::env::var("NUV_BRNA_429_RETRIES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(3)
+}
+
+/// Base backoff before retrying a `capacity_exhausted` 429, in milliseconds,
+/// from `NUV_BRNA_429_BACKOFF_MS` (default 1500). Doubles each retry with jitter,
+/// capped at `brna_429_backoff_max_ms`.
+pub fn brna_429_backoff_ms() -> u64 {
+    std::env::var("NUV_BRNA_429_BACKOFF_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(1500)
+}
+
+/// Ceiling for the `capacity_exhausted` retry backoff, from
+/// `NUV_BRNA_429_BACKOFF_MAX_MS` (default 10000).
+pub fn brna_429_backoff_max_ms() -> u64 {
+    std::env::var("NUV_BRNA_429_BACKOFF_MAX_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(10_000)
+}
+
+/// Total seconds a request may WAIT for a free concurrency slot before giving
+/// up, from `NUV_BRNA_BUSY_WAIT_SECS` (default 20). Requests queue here rather
+/// than being refused with a 429 — the point of the guard is to make bursts
+/// slow down, not fail.
+pub fn brna_busy_wait_secs() -> u64 {
+    std::env::var("NUV_BRNA_BUSY_WAIT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(20)
+}
+
+
 #[derive(Debug, Clone)]
 pub struct ModelDef {
     pub id: &'static str,

@@ -1,4 +1,5 @@
 pub mod manager;
+pub mod concurrency;
 pub mod error_classifier;
 pub mod key_manager;
 pub mod registry;

@@ -1,10 +1,13 @@
 use async_trait::async_trait;
 use std::sync::Arc;
+use std::time::Duration;
 
+use futures::StreamExt;
 use sqlx::PgPool;
 
 use crate::db::models::ApiKey;
 use crate::error::GatewayError;
+use crate::providers::concurrency::{ConcurrencyGuard, ConcurrencyTracker};
 use crate::providers::key_manager::KeyManager;
 use crate::providers::result::{ChatResult, ChatStreamResult, FailedKeyAttempt};
 use crate::providers::traits::Provider;
@@ -18,14 +21,44 @@ use super::constants;
 
 /// Baruna Dev provider — only locks keys on 401 (dead credential).
 /// All other statuses (400/402/403/404/429/5xx) leave the key available.
+///
+/// Baruna's 429s come from **concurrency**, not from a per-minute budget: three
+/// simultaneous requests on one key are fine, a fourth gets
+/// `429 {"error":{"code":"capacity_exhausted"}}`. The `NUV_BRNA_RPM` window never
+/// trips on a burst that small, which is why it did not stop the 429s (and the
+/// repeated hammering is what got keys banned upstream).
+///
+/// Two guards now sit in front of upstream:
+/// 1. `ConcurrencyTracker` — at most `NUV_BRNA_CONCURRENCY` in-flight requests
+///    per key. A request that finds every key saturated **waits** for a slot
+///    (bounded by `NUV_BRNA_BUSY_WAIT_SECS`) instead of failing, so a burst
+///    becomes a queue.
+/// 2. `capacity_exhausted` retry — if upstream still answers 429, back off
+///    (exponential + jitter) and retry the same key up to
+///    `NUV_BRNA_429_RETRIES` times before failing over.
 pub struct BrnaProvider {
     metadata: ProviderMetadata,
     keys: KeyManager,
     client: BrnaClient,
+    concurrency: ConcurrencyTracker,
 }
 
+/// True only for a dead credential. **Never** 429: a rate-limited key must stay
+/// available for the next request.
 fn is_key_error(status: Option<u16>) -> bool {
     matches!(status, Some(401))
+}
+
+/// Baruna's "too many in flight on this key" answer — transient, retryable on
+/// the SAME key. A quota/billing 429 must not be retried this way.
+fn is_capacity_exhausted(err: &GatewayError) -> bool {
+    match err {
+        GatewayError::ProviderHttpError { status, body, .. } if *status == 429 => {
+            let b = body.to_ascii_lowercase();
+            b.contains("capacity_exhausted") || b.contains("capacity exhausted")
+        }
+        _ => false,
+    }
 }
 
 impl BrnaProvider {
@@ -52,37 +85,87 @@ impl BrnaProvider {
             keys: KeyManager::new_with_pool(keys, constants::PROVIDER_ID, Some((*db).clone()))
                 .with_rpm(constants::brna_rpm()),
             client: BrnaClient::new(),
+            concurrency: ConcurrencyTracker::new(constants::brna_concurrency()),
         }
     }
 
-    /// Acquire a key, PAUSING (not failing) when every key is over its RPM cap.
-    /// Baruna's upstream RPM is a hard error, so we absorb the burst locally by
-    /// waiting for the sliding window to free a slot before touching upstream.
-    /// Waits up to ~12s (6 × 2s); only then surfaces 429 if the pool is still
-    /// saturated.
-    async fn acquire_key(&self, excluded: &[String]) -> Result<ApiKey, GatewayError> {
-        const WAIT_TRIES: u32 = 6;
-        const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-        let mut waits = 0u32;
+    /// How long a request may queue for a free concurrency slot.
+    fn busy_wait(&self) -> Duration {
+        Duration::from_secs(constants::brna_busy_wait_secs())
+    }
+
+    /// Pick a key that has BOTH a free RPM slot and a free concurrency slot,
+    /// returning the guard so the slot is held for the whole request.
+    ///
+    /// Only the key that is actually dialled gets its RPM slot charged
+    /// (`commit_pick`), so a burst that waits in the queue does not burn the
+    /// minute budget of keys it never touches.
+    async fn acquire_key(
+        &self,
+        excluded: &[String],
+    ) -> Result<(ApiKey, ConcurrencyGuard), GatewayError> {
+        let deadline = std::time::Instant::now() + self.busy_wait();
+        let mut warned = false;
+        let unlimited = self.concurrency.is_unlimited();
+
         loop {
-            match self.keys.next_excluding(None, excluded) {
-                Ok(key) => return Ok(key),
-                Err(e @ GatewayError::AllKeysRateLimited(_)) => {
-                    if waits >= WAIT_TRIES {
-                        return Err(e);
+            // Probe every eligible key (no RPM slot consumed here).
+            for key_id in self.keys.available_key_ids(excluded) {
+                // Concurrency first: a full key is skipped without charging RPM.
+                let Some(guard) = self.concurrency.try_acquire(&key_id) else {
+                    continue;
+                };
+                match self.keys.commit_pick(&key_id) {
+                    Ok(key) => return Ok((key, guard)),
+                    Err(_) => {
+                        // RPM wall (or key vanished) — release the slot and move on.
+                        drop(guard);
+                        continue;
                     }
-                    waits += 1;
-                    tracing::info!(
-                        "BRNA: all keys over RPM cap, pausing {}s (try {}/{})",
-                        WAIT.as_secs(),
-                        waits,
-                        WAIT_TRIES
-                    );
-                    tokio::time::sleep(WAIT).await;
                 }
-                Err(e) => return Err(e),
             }
+
+            if std::time::Instant::now() >= deadline {
+                return Err(if unlimited {
+                    GatewayError::AllKeysRateLimited(constants::PROVIDER_ID.to_string())
+                } else {
+                    GatewayError::AllKeysBusy(constants::PROVIDER_ID.to_string())
+                });
+            }
+
+            if !warned {
+                warned = true;
+                tracing::info!(
+                    "BRNA: pool saturated (inflight={}, cap/key={}), queuing up to {}s",
+                    self.concurrency.total_inflight(),
+                    self.concurrency.limit(),
+                    self.busy_wait().as_secs()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// Sleep before retrying `capacity_exhausted`: exponential with jitter,
+    /// capped by `NUV_BRNA_429_BACKOFF_MAX_MS`.
+    async fn backoff_capacity(&self, attempt: u32) {
+        let base = constants::brna_429_backoff_ms();
+        let max = constants::brna_429_backoff_max_ms().max(base);
+        let ceil = base.saturating_mul(1u64 << attempt.min(6)).min(max);
+        // Jitter in [ceil/2, ceil] so parallel retries do not re-collide.
+        let jitter = (ceil / 2).max(1);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64)
+            .unwrap_or(0);
+        let sleep_ms = (ceil - jitter) + (nanos % jitter);
+        tracing::info!(
+            "BRNA: 429 capacity_exhausted, backing off {}ms (retry {}/{})",
+            sleep_ms,
+            attempt + 1,
+            constants::brna_429_retries()
+        );
+        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
     }
 
     fn models_static(&self) -> Vec<Model> {
@@ -146,8 +229,10 @@ impl Provider for BrnaProvider {
         let mut last_status: Option<u16> = None;
         let total = self.keys.total_count();
         let mut last_attempted_key_id: Option<String> = None;
-        for _ in 0..total {
-            let key = match self.acquire_key(&excluded).await {
+        let max_429 = constants::brna_429_retries();
+
+        for _ in 0..total.max(1) {
+            let (key, _conc_guard) = match self.acquire_key(&excluded).await {
                 Ok(k) => k,
                 Err(e) => {
                     if last_attempted_key_id.is_none() {
@@ -172,27 +257,39 @@ impl Provider for BrnaProvider {
                     continue;
                 }
             };
-            match self.client.send_collect(body.clone(), &cred).await {
-                Ok(response) => {
-                    self.keys.mark_success(&key_id);
-                    return Ok(ChatResult {
-                        response,
-                        used_key_id: Some(key_id),
-                        failed_keys: failed,
-                    });
-                }
-                Err(e) => {
-                    excluded.push(key_id.clone());
-                    last_status = e.http_status();
-                    if is_key_error(last_status) {
-                        self.keys.lock_key(&key_id, 401, e.to_string());
+
+            // Retry `capacity_exhausted` on the SAME key before failing over.
+            let mut attempt_429 = 0u32;
+            loop {
+                match self.client.send_collect(body.clone(), &cred).await {
+                    Ok(response) => {
+                        self.keys.mark_success(&key_id);
+                        return Ok(ChatResult {
+                            response,
+                            used_key_id: Some(key_id),
+                            failed_keys: failed,
+                        });
                     }
-                    last_error = Some(e.to_string());
-                    failed.push(FailedKeyAttempt { key_id, error: e });
-                    continue;
+                    Err(e) => {
+                        let status = e.http_status();
+                        if is_capacity_exhausted(&e) && attempt_429 < max_429 {
+                            self.backoff_capacity(attempt_429).await;
+                            attempt_429 += 1;
+                            continue;
+                        }
+                        excluded.push(key_id.clone());
+                        last_status = status;
+                        if is_key_error(status) {
+                            self.keys.lock_key(&key_id, 401, e.to_string());
+                        }
+                        last_error = Some(e.to_string());
+                        failed.push(FailedKeyAttempt { key_id, error: e });
+                        break;
+                    }
                 }
             }
         }
+
         if let Some(key_id) = last_attempted_key_id {
             return Err(GatewayError::ProviderHttpError {
                 status: last_status.unwrap_or(503),
@@ -217,13 +314,15 @@ impl Provider for BrnaProvider {
         let mut last_error: Option<String> = None;
         let mut last_status: Option<u16> = None;
         let total = self.keys.total_count();
+        let max_429 = constants::brna_429_retries();
         if total == 0 {
             return Err(GatewayError::NoAvailableKeys(
                 "No Baruna Dev keys configured".into(),
             ));
         }
+
         for _ in 0..total {
-            let key = match self.acquire_key(&excluded).await {
+            let (key, conc_guard) = match self.acquire_key(&excluded).await {
                 Ok(k) => k,
                 Err(e) => {
                     if last_attempted_key_id.is_none() {
@@ -248,28 +347,47 @@ impl Provider for BrnaProvider {
                     continue;
                 }
             };
-            match self.client.send_stream(body.clone(), &cred).await {
-                Ok(stream) => {
-                    self.keys.mark_success(&key_id);
-                    return Ok(ChatStreamResult {
-                        stream,
-                        used_key_id: Some(key_id),
-                        failed_keys: failed,
-                        last_attempted_key_id,
-                    });
-                }
-                Err(e) => {
-                    excluded.push(key_id.clone());
-                    last_status = e.http_status();
-                    if is_key_error(last_status) {
-                        self.keys.lock_key(&key_id, 401, e.to_string());
+
+            let mut attempt_429 = 0u32;
+            loop {
+                match self.client.send_stream(body.clone(), &cred).await {
+                    Ok(stream) => {
+                        self.keys.mark_success(&key_id);
+                        // A stream that is still producing is still an in-flight
+                        // request upstream. Holding the guard inside the streamed
+                        // item releases the slot exactly when the consumer drops
+                        // the stream, not when headers arrive.
+                        let stream = stream.map(move |item| {
+                            let _hold = &conc_guard;
+                            item
+                        });
+                        return Ok(ChatStreamResult {
+                            stream: Box::pin(stream),
+                            used_key_id: Some(key_id),
+                            failed_keys: failed,
+                            last_attempted_key_id,
+                        });
                     }
-                    last_error = Some(e.to_string());
-                    failed.push(FailedKeyAttempt { key_id, error: e });
-                    continue;
+                    Err(e) => {
+                        let status = e.http_status();
+                        if is_capacity_exhausted(&e) && attempt_429 < max_429 {
+                            self.backoff_capacity(attempt_429).await;
+                            attempt_429 += 1;
+                            continue;
+                        }
+                        excluded.push(key_id.clone());
+                        last_status = status;
+                        if is_key_error(status) {
+                            self.keys.lock_key(&key_id, 401, e.to_string());
+                        }
+                        last_error = Some(e.to_string());
+                        failed.push(FailedKeyAttempt { key_id, error: e });
+                        break;
+                    }
                 }
             }
         }
+
         Err(GatewayError::ProviderHttpError {
             status: last_status.unwrap_or(503),
             body: last_error.unwrap_or_default(),
