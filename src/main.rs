@@ -36,6 +36,9 @@ async fn main() -> anyhow::Result<()> {
 
     let app_state = state::AppState::new(cfg, pool).await?;
 
+    // Outbound proxy switch — providers consult this before sending.
+    services::proxy_pool::init(app_state.db.clone());
+
     let listener = tokio::net::TcpListener::bind(format!(
         "{}:{}",
         app_state.config.server.host, app_state.config.server.port

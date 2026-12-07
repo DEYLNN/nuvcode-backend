@@ -324,6 +324,113 @@ pub async fn run(pool: &PgPool) -> anyhow::Result<()> {
     .execute(pool)
     .await?;
 
+    // Outbound proxies — optional egress hops for providers.
+    // `scheme` is the protocol spoken *to the proxy*: http (CONNECT),
+    // https (TLS to proxy, e.g. URnetwork hosted proxies) or socks5.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS proxies (
+            id TEXT PRIMARY KEY,
+            scheme TEXT NOT NULL DEFAULT 'http',
+            host TEXT NOT NULL,
+            port BIGINT NOT NULL,
+            username TEXT NOT NULL DEFAULT '',
+            password TEXT NOT NULL DEFAULT '',
+            label TEXT,
+            country TEXT NOT NULL DEFAULT '',
+            city TEXT NOT NULL DEFAULT '',
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            latency_ms BIGINT,
+            success_count BIGINT NOT NULL DEFAULT 0,
+            fail_count BIGINT NOT NULL DEFAULT 0,
+            used_by BIGINT NOT NULL DEFAULT 0,
+            last_checked_at TEXT,
+            last_error TEXT,
+            created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW(), 'YYYY-MM-DD"T"HH24:MI:SS'),
+            updated_at TEXT NOT NULL DEFAULT TO_CHAR(NOW(), 'YYYY-MM-DD"T"HH24:MI:SS')
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // Legacy installs shipped a `proxies` table with a narrower shape
+    // (protocol/usage_count/last_used, no scheme or health counters).
+    // Bring any existing table up to the current schema instead of dropping it
+    // — prod may already hold rows.
+    for stmt in [
+        "ALTER TABLE proxies ADD COLUMN IF NOT EXISTS scheme TEXT",
+        "ALTER TABLE proxies ADD COLUMN IF NOT EXISTS city TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE proxies ADD COLUMN IF NOT EXISTS latency_ms BIGINT",
+        "ALTER TABLE proxies ADD COLUMN IF NOT EXISTS success_count BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE proxies ADD COLUMN IF NOT EXISTS fail_count BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE proxies ADD COLUMN IF NOT EXISTS used_by BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE proxies ADD COLUMN IF NOT EXISTS last_checked_at TEXT",
+        "ALTER TABLE proxies ADD COLUMN IF NOT EXISTS last_error TEXT",
+    ] {
+        sqlx::query(stmt).execute(pool).await?;
+    }
+    sqlx::query("UPDATE proxies SET scheme = COALESCE(NULLIF(scheme, ''), protocol, 'http') WHERE scheme IS NULL OR scheme = ''")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE proxies ALTER COLUMN scheme SET DEFAULT 'http'")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE proxies ALTER COLUMN scheme SET NOT NULL")
+        .execute(pool)
+        .await?;
+    // Legacy label was NOT NULL DEFAULT '' — the API writes NULL when absent.
+    sqlx::query("ALTER TABLE proxies ALTER COLUMN label DROP NOT NULL")
+        .execute(pool)
+        .await?;
+    // Legacy credential/location columns were nullable; the API decodes them
+    // as plain Strings, so normalise NULL -> '' and lock the columns down.
+    sqlx::query(
+        "UPDATE proxies SET username = COALESCE(username, ''), password = COALESCE(password, ''), \
+            country = COALESCE(country, ''), city = COALESCE(city, '') \
+         WHERE username IS NULL OR password IS NULL OR country IS NULL OR city IS NULL",
+    )
+    .execute(pool)
+    .await?;
+    for stmt in [
+        "ALTER TABLE proxies ALTER COLUMN username SET DEFAULT ''",
+        "ALTER TABLE proxies ALTER COLUMN password SET DEFAULT ''",
+        "ALTER TABLE proxies ALTER COLUMN country SET DEFAULT ''",
+        "ALTER TABLE proxies ALTER COLUMN username SET NOT NULL",
+        "ALTER TABLE proxies ALTER COLUMN password SET NOT NULL",
+        "ALTER TABLE proxies ALTER COLUMN country SET NOT NULL",
+        "ALTER TABLE proxies ALTER COLUMN city SET NOT NULL",
+    ] {
+        sqlx::query(stmt).execute(pool).await?;
+    }
+
+    // One row per endpoint — bulk import dedupes against this index.
+    // Hosts are stored lowercase by the import path.
+    sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_proxies_endpoint ON proxies (host, port)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_proxies_active ON proxies (is_active)")
+        .execute(pool)
+        .await?;
+
+    // Per-provider outbound proxy switch. OFF by default — the provider talks
+    // to upstream directly. When ON, every request for that provider is routed
+    // through one of `proxies` (json array of proxy ids, in preference order).
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS provider_proxies (
+            provider_id TEXT PRIMARY KEY,
+            mode TEXT NOT NULL DEFAULT 'off',
+            proxies TEXT NOT NULL DEFAULT '[]',
+            updated_at TEXT NOT NULL DEFAULT TO_CHAR(NOW(), 'YYYY-MM-DD"T"HH24:MI:SS')
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
     tracing::info!("Database migrations complete");
     Ok(())
 }

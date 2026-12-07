@@ -2,8 +2,8 @@ pub const PROVIDER_ID: &str = "clp";
 pub const PROVIDER_NAME: &str = "ClaudePeak";
 pub const CATEGORY: &str = "apikey";
 pub const COLOR: &str = "#8B5CF6";
-/// Icon: default (no custom asset shipped for this provider).
-pub const ICON_NAME: &str = "default_provider.png";
+/// Icon: purple badge asset in `frontend/public/providers/claudepeak.png`.
+pub const ICON_NAME: &str = "claudepeak.png";
 pub const BASE_URL: &str = "https://api.claudepeak.com/v1";
 pub const VALIDATE_URL: &str = "https://api.claudepeak.com/v1/models";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;

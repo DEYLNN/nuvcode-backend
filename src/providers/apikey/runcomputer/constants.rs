@@ -2,7 +2,7 @@ pub const PROVIDER_ID: &str = "run";
 pub const PROVIDER_NAME: &str = "Runcomputer Cloud";
 pub const CATEGORY: &str = "apikey";
 pub const COLOR: &str = "#111827";
-pub const ICON_NAME: &str = "default_provider.png";
+pub const ICON_NAME: &str = "run.png";
 // BASE_URL carries no /v1 — client.rs appends "/v1/chat/completions".
 pub const BASE_URL: &str = "https://api.runcomputer.id";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;

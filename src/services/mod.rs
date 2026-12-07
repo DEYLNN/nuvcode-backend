@@ -3,6 +3,7 @@ pub mod caveman;
 pub mod gateway;
 pub mod key_strategy;
 pub mod ponytail;
+pub mod proxy_pool;
 pub mod rtk;
 pub mod rtk_filters;
 pub mod thinking_filter;

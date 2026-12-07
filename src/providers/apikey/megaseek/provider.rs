@@ -5,6 +5,8 @@ use sqlx::PgPool;
 
 use crate::db::models::ApiKey;
 use crate::error::GatewayError;
+use crate::services::proxy_pool::{self, Candidate};
+use crate::types::chat::{ChatCompletionChunk, ChatCompletionResponse};
 use crate::providers::key_manager::KeyManager;
 use crate::providers::result::{ChatResult, ChatStreamResult, FailedKeyAttempt};
 use crate::providers::traits::Provider;
@@ -149,6 +151,64 @@ impl MSProvider {
     }
 }
 
+fn is_network_error(e: &GatewayError) -> bool {
+    matches!(e, GatewayError::ProviderError(m) if m.starts_with("MS network:"))
+}
+
+impl MSProvider {
+    /// Sends through the provider's proxy plan (empty plan = direct).
+    /// Transport failures rotate to the next proxy; a real upstream answer
+    /// (4xx/5xx) is returned immediately so HTTP semantics stay intact.
+    async fn send_collect(
+        &self,
+        body: &serde_json::Value,
+        cred: &MSCredential,
+        proxies: &[Candidate],
+    ) -> Result<ChatCompletionResponse, GatewayError> {
+        if proxies.is_empty() {
+            return self.client.send_collect(body.clone(), cred).await;
+        }
+        let mut last: Option<GatewayError> = None;
+        for cand in proxies {
+            match self.client.send_collect_via(&cand.client, body.clone(), cred).await {
+                Ok(r) => return Ok(r),
+                Err(e) if is_network_error(&e) => {
+                    tracing::warn!(proxy = %cand.url, error = %e, "megaseek proxy unreachable, rotating");
+                    last = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| GatewayError::ProviderError("all proxies unreachable".into())))
+    }
+
+    async fn send_stream(
+        &self,
+        body: &serde_json::Value,
+        cred: &MSCredential,
+        proxies: &[Candidate],
+    ) -> Result<
+        futures::stream::BoxStream<'static, Result<ChatCompletionChunk, GatewayError>>,
+        GatewayError,
+    > {
+        if proxies.is_empty() {
+            return self.client.send_stream(body.clone(), cred).await;
+        }
+        let mut last: Option<GatewayError> = None;
+        for cand in proxies {
+            match self.client.send_stream_via(&cand.client, body.clone(), cred).await {
+                Ok(s) => return Ok(s),
+                Err(e) if is_network_error(&e) => {
+                    tracing::warn!(proxy = %cand.url, error = %e, "megaseek proxy unreachable, rotating");
+                    last = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| GatewayError::ProviderError("all proxies unreachable".into())))
+    }
+}
+
 #[async_trait]
 impl Provider for MSProvider {
     fn metadata(&self) -> ProviderMetadata {
@@ -160,6 +220,7 @@ impl Provider for MSProvider {
         request: ChatCompletionRequest,
     ) -> Result<ChatResult, GatewayError> {
         let body = self.build_body(&request, false);
+        let proxies = proxy_pool::plan(constants::PROVIDER_ID).await;
         let mut failed: Vec<FailedKeyAttempt> = Vec::new();
         let mut excluded: Vec<String> = Vec::new();
         let mut last_error: Option<String> = None;
@@ -192,7 +253,7 @@ impl Provider for MSProvider {
                     continue;
                 }
             };
-            match self.client.send_collect(body.clone(), &cred).await {
+            match self.send_collect(&body, &cred, &proxies).await {
                 Ok(response) => {
                     self.keys.mark_success(&key_id);
                     return Ok(ChatResult {
@@ -231,6 +292,7 @@ impl Provider for MSProvider {
         request: ChatCompletionRequest,
     ) -> Result<ChatStreamResult, GatewayError> {
         let body = self.build_body(&request, true);
+        let proxies = proxy_pool::plan(constants::PROVIDER_ID).await;
         let mut failed: Vec<FailedKeyAttempt> = Vec::new();
         let mut excluded: Vec<String> = Vec::new();
         let mut last_attempted_key_id: Option<String> = None;
@@ -268,7 +330,7 @@ impl Provider for MSProvider {
                     continue;
                 }
             };
-            match self.client.send_stream(body.clone(), &cred).await {
+            match self.send_stream(&body, &cred, &proxies).await {
                 Ok(stream) => {
                     self.keys.mark_success(&key_id);
                     return Ok(ChatStreamResult {

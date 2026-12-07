@@ -43,13 +43,24 @@ impl MSClient {
         body: Value,
         cred: &MSCredential,
     ) -> Result<ChatCompletionResponse, GatewayError> {
+        self.send_collect_via(&self.http, body, cred).await
+    }
+
+    /// Same as `send_collect`, but through a caller-supplied client so the
+    /// per-provider proxy switch can pick the egress.
+    pub async fn send_collect_via(
+        &self,
+        http: &Client,
+        body: Value,
+        cred: &MSCredential,
+    ) -> Result<ChatCompletionResponse, GatewayError> {
         let url = format!("{}/v1/chat/completions", constants::BASE_URL);
         let response = self
-            .headers(self.http.post(&url), cred)
+            .headers(http.post(&url), cred)
             .json(&body)
             .send()
             .await
-            .map_err(|e| GatewayError::ProviderError(format!("MS HTTP: {}", e)))?;
+            .map_err(map_send_error)?;
 
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -139,13 +150,24 @@ impl MSClient {
         body: Value,
         cred: &MSCredential,
     ) -> Result<BoxStream<'static, Result<ChatCompletionChunk, GatewayError>>, GatewayError> {
+        self.send_stream_via(&self.http, body, cred).await
+    }
+
+    /// Streaming variant of `send_collect_via` — used when the proxy switch is
+    /// on, so streamed responses also leave through the chosen proxy.
+    pub async fn send_stream_via(
+        &self,
+        http: &Client,
+        body: Value,
+        cred: &MSCredential,
+    ) -> Result<BoxStream<'static, Result<ChatCompletionChunk, GatewayError>>, GatewayError> {
         let url = format!("{}/v1/chat/completions", constants::BASE_URL);
         let response = self
-            .headers(self.http.post(&url), cred)
+            .headers(http.post(&url), cred)
             .json(&body)
             .send()
             .await
-            .map_err(|e| GatewayError::ProviderError(format!("MS HTTP: {}", e)))?;
+            .map_err(map_send_error)?;
 
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -298,5 +320,15 @@ impl MSClient {
             }],
             usage: usage.clone(),
         })
+    }
+}
+
+/// Transport failures are tagged `MS network:` so the provider rotates to the
+/// next proxy instead of burning a key attempt on an unreachable egress.
+fn map_send_error(e: reqwest::Error) -> GatewayError {
+    if crate::services::proxy_pool::is_transport(&e) {
+        GatewayError::ProviderError(format!("MS network: {e}"))
+    } else {
+        GatewayError::ProviderError(format!("MS HTTP: {e}"))
     }
 }

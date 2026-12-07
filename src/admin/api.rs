@@ -17,10 +17,12 @@ pub fn admin_routes(state: Arc<AppState>) -> Router {
         .merge(models_routes(state.clone()))
         .merge(usage_routes(state.clone()))
         .merge(combos_routes(state.clone()))
+        .merge(proxies_routes(state.clone()))
+        .merge(provider_proxy_routes(state.clone()))
         .merge(quota_routes(state.clone()))
         .merge(routes::unsloth::unsloth_routes(state.clone()))
 }
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 
 fn providers_routes(state: Arc<AppState>) -> Router {
     Router::new()
@@ -285,6 +287,42 @@ fn combos_routes(state: Arc<AppState>) -> Router {
         .route(
             "/admin/api/workspace-nodes/:node",
             delete(routes::combos::api_delete_node),
+        )
+        .with_state(state)
+}
+
+fn proxies_routes(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/admin/api/proxies", get(routes::proxies::api_list_proxies))
+        .route("/admin/api/proxies/bulk", post(routes::proxies::api_bulk_import))
+        .route(
+            "/admin/api/proxies/bulk-delete",
+            post(routes::proxies::api_bulk_delete),
+        )
+        .route(
+            "/admin/api/proxies/:id",
+            patch(routes::proxies::api_update_proxy),
+        )
+        .route(
+            "/admin/api/proxies/:id",
+            delete(routes::proxies::api_delete_proxy),
+        )
+        .route(
+            "/admin/api/proxies/:id/test",
+            post(routes::proxies::api_test_proxy),
+        )
+        .with_state(state)
+}
+
+fn provider_proxy_routes(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route(
+            "/admin/api/provider-proxies/:provider_id",
+            get(routes::provider_proxies::api_get_provider_proxies),
+        )
+        .route(
+            "/admin/api/provider-proxies/:provider_id",
+            put(routes::provider_proxies::api_put_provider_proxies),
         )
         .with_state(state)
 }

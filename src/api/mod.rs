@@ -1,5 +1,6 @@
 pub mod chat;
 pub mod models;
+pub mod proxies_api;
 
 use axum::extract::State;
 use axum::routing::get;
@@ -16,10 +17,12 @@ pub fn routes(state: Arc<AppState>) -> Router {
     // so we can attach handlers without state before `with_state`.
     let chat = crate::api::chat::routes(state.clone()); // has /v1/chat/completions, with_state
     let models = crate::api::models::routes(state.clone()); // has /v1/models, with_state
-    
+    let proxies = crate::api::proxies_api::routes(state.clone()); // has /v1/proxies
+
     Router::new()
         .merge(chat)
         .merge(models)
+        .merge(proxies)
         .route("/v1/health", get(v1_health).with_state(state.clone()))
         .route("/v1/providers", get(list_providers).with_state(state.clone()))
 }
