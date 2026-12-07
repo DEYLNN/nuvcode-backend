@@ -370,9 +370,25 @@ pub async fn run(pool: &PgPool) -> anyhow::Result<()> {
     ] {
         sqlx::query(stmt).execute(pool).await?;
     }
-    sqlx::query("UPDATE proxies SET scheme = COALESCE(NULLIF(scheme, ''), protocol, 'http') WHERE scheme IS NULL OR scheme = ''")
-        .execute(pool)
-        .await?;
+    // `protocol` only exists on legacy installs. A fresh install creates the
+    // table above without it, and Postgres has no IF-guard inside COALESCE —
+    // referencing a missing column aborts startup, so probe the relation the
+    // UPDATE will actually hit (resolved through search_path).
+    let has_legacy_protocol: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute \
+         WHERE attrelid = to_regclass('proxies') AND attname = 'protocol' AND NOT attisdropped)",
+    )
+    .fetch_one(pool)
+    .await?;
+    if has_legacy_protocol {
+        sqlx::query("UPDATE proxies SET scheme = COALESCE(NULLIF(scheme, ''), protocol, 'http') WHERE scheme IS NULL OR scheme = ''")
+            .execute(pool)
+            .await?;
+    } else {
+        sqlx::query("UPDATE proxies SET scheme = 'http' WHERE scheme IS NULL OR scheme = ''")
+            .execute(pool)
+            .await?;
+    }
     sqlx::query("ALTER TABLE proxies ALTER COLUMN scheme SET DEFAULT 'http'")
         .execute(pool)
         .await?;
