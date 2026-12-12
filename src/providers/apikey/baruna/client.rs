@@ -41,6 +41,31 @@ fn strip_zw(s: &str) -> String {
     s.chars().filter(|c| !ZERO_WIDTH.contains(c)).collect()
 }
 
+/// Short ASCII tag Baruna prepends to the assistant content as a visible
+/// watermark — observed: `[B]`, `[BR]`, `[Baruna]`. Always at the very start,
+/// optionally followed by a space or newline before the real answer.
+/// Stripped from both collect and stream paths.
+fn strip_tag_prefix(s: &str) -> String {
+    let trimmed = s.trim_start();
+    // Match `[<word>]` where <word> is B, BR, or Baruna (case-insensitive).
+    if !trimmed.starts_with('[') {
+        return s.to_string();
+    }
+    let after_bracket = &trimmed[1..];
+    let close = match after_bracket.find(']') {
+        Some(i) => i,
+        None => return s.to_string(),
+    };
+    let tag = after_bracket[..close].to_ascii_lowercase();
+    if matches!(tag.as_str(), "b" | "br" | "baruna") {
+        after_bracket[close + 1..]
+            .trim_start_matches([' ', '\n', '\r', '\t'])
+            .to_string()
+    } else {
+        s.to_string()
+    }
+}
+
 /// Drop trailing blank/footer lines (the footer can be appended at the end).
 fn strip_trailing_footer(s: &str) -> String {
     let mut lines: Vec<&str> = s.lines().collect();
@@ -60,7 +85,8 @@ fn strip_trailing_footer(s: &str) -> String {
 /// against stray placement).
 fn scrub_response(raw: &str) -> String {
     let cleaned = strip_zw(raw);
-    let kept: Vec<&str> = cleaned
+    let tagged = strip_tag_prefix(&cleaned);
+    let kept: Vec<&str> = tagged
         .lines()
         .filter(|ln| !is_footer_line(ln))
         .collect();
@@ -118,12 +144,13 @@ impl StreamScrubber {
         self.leading_done = true;
         let buf = std::mem::take(&mut self.leading);
         let cleaned = strip_zw(&buf);
-        let mut lines = cleaned.splitn(2, '\n');
+        let detagged = strip_tag_prefix(&cleaned);
+        let mut lines = detagged.splitn(2, '\n');
         let first = lines.next().unwrap_or("");
         let body = if is_footer_line(first) {
             lines.next().unwrap_or("").trim_start_matches('\n').to_string()
         } else {
-            cleaned
+            detagged
         };
         self.emit(&body)
     }
@@ -525,6 +552,41 @@ mod tests {
     #[test]
     fn scrub_keeps_clean_content() {
         assert_eq!(scrub_response("Just an answer."), "Just an answer.");
+    }
+
+    #[test]
+    fn strip_tag_b() {
+        assert_eq!(strip_tag_prefix("[B]hey Jack. i'm here."), "hey Jack. i'm here.");
+    }
+
+    #[test]
+    fn strip_tag_br() {
+        assert_eq!(strip_tag_prefix("[BR] Hello world"), "Hello world");
+    }
+
+    #[test]
+    fn strip_tag_baruna() {
+        assert_eq!(strip_tag_prefix("[Baruna]\nThe sea is calm."), "The sea is calm.");
+    }
+
+    #[test]
+    fn strip_tag_with_space() {
+        assert_eq!(strip_tag_prefix("[B] hi"), "hi");
+    }
+
+    #[test]
+    fn strip_tag_not_a_tag() {
+        // [code] is not a Baruna tag — must survive
+        assert_eq!(strip_tag_prefix("[code] hello"), "[code] hello");
+    }
+
+    #[test]
+    fn scrub_strips_tag_and_footer() {
+        let raw = "[B]hey Jack.\n\n_deepseek-v4-1-flash-1017 | Hosted by Baruna Router (@Barunarouter_bot)_";
+        let out = scrub_response(raw);
+        assert!(!out.contains("[B]"), "tag must be stripped, got {out:?}");
+        assert!(!out.to_ascii_lowercase().contains("baruna"), "footer must be stripped, got {out:?}");
+        assert_eq!(out, "hey Jack.");
     }
 
     #[test]

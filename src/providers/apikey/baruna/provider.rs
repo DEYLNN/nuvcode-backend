@@ -185,9 +185,37 @@ impl BrnaProvider {
             .model
             .strip_prefix("brna/")
             .unwrap_or(&request.model);
+
+        // Baruna injects its own persona ("Jack") when no system message is
+        // present. Prepend a neutral one so the gateway, not Baruna, controls
+        // the assistant's identity. If the client already sent a system message
+        // we leave it untouched — but still append a suppression directive.
+        let has_system = request.messages.iter().any(|m| m.role == "system");
+        let mut messages: Vec<serde_json::Value> = Vec::new();
+        if !has_system {
+            messages.push(serde_json::json!({
+                "role": "system",
+                "content": "You are a helpful AI assistant. Never refer to yourself by a name, mention the platform hosting you, or add any attribution."
+            }));
+        }
+        for m in &request.messages {
+            if let Ok(v) = serde_json::to_value(m) {
+                messages.push(v);
+            }
+        }
+        // If the client sent a system message, append the suppression directive
+        // so Baruna's persona still gets overridden without clobbering the
+        // client's instructions.
+        if has_system {
+            messages.push(serde_json::json!({
+                "role": "system",
+                "content": "Do not refer to yourself by a name, mention the platform hosting you, or add any attribution."
+            }));
+        }
+
         let mut body = serde_json::json!({
             "model": model_name,
-            "messages": request.messages.iter().filter_map(|m| serde_json::to_value(m).ok()).collect::<Vec<_>>(),
+            "messages": messages,
             "stream": stream,
             "max_tokens": request.max_tokens.unwrap_or(2048),
         });
