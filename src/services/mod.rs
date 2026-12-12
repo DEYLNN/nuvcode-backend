@@ -8,4 +8,5 @@ pub mod rtk;
 pub mod rtk_filters;
 pub mod thinking_filter;
 pub mod tool_normalizer;
+pub mod uncensored;
 pub mod usage_tracking;

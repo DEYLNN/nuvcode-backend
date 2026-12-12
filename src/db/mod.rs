@@ -910,9 +910,9 @@ pub struct UnslothModelRow {
     pub api_key: String,
     pub upstream_model: String,
     pub context_length: i64,
-    pub supports_tools: i64,
-    pub supports_vision: i64,
-    pub is_active: i64,
+    pub supports_tools: bool,
+    pub supports_vision: bool,
+    pub is_active: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -960,7 +960,7 @@ pub async fn create_unsloth_model(
     sqlx::query(
         r#"INSERT INTO unsloth_models (id, label, base_url, api_key, upstream_model,
             context_length, supports_tools, supports_vision, is_active)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1)"#,
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true)"#,
     )
     .bind(id)
     .bind(label)

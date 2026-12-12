@@ -55,7 +55,7 @@ impl UnslothProvider {
         db::get_unsloth_model(&self.db, model_label)
             .await
             .map_err(|e| GatewayError::ProviderError(format!("Unsloth DB: {}", e)))?
-            .filter(|m| m.is_active != 0)
+            .filter(|m| m.is_active)
             .ok_or_else(|| GatewayError::ProviderError(format!("Unsloth model '{}' not found or inactive", model_label)))
     }
 
@@ -126,7 +126,7 @@ impl Provider for UnslothProvider {
         let rows = db::list_unsloth_models(&self.db)
             .await
             .map_err(|e| GatewayError::ProviderError(format!("Unsloth DB: {}", e)))?;
-        let models = rows.iter().filter(|m| m.is_active != 0).map(|m| Model {
+        let models = rows.iter().filter(|m| m.is_active).map(|m| Model {
             id: format!("{}/{}", constants::PROVIDER_ID, m.id),
             object: "model".to_string(),
             owned_by: constants::PROVIDER_ID.to_string(),
@@ -139,7 +139,7 @@ impl Provider for UnslothProvider {
         let rows = db::list_unsloth_models(&self.db)
             .await
             .map_err(|e| GatewayError::ProviderError(format!("Unsloth DB: {}", e)))?;
-        Ok(rows.iter().any(|m| m.is_active != 0))
+        Ok(rows.iter().any(|m| m.is_active))
     }
 
     async fn authenticate(&self) -> Result<(), GatewayError> {

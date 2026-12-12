@@ -16,6 +16,7 @@ use crate::middleware::auth::GatewayKeyInfo;
 use crate::services::caveman;
 use crate::services::ponytail;
 use crate::services::rtk;
+use crate::services::uncensored;
 use crate::services::tool_normalizer::normalize_tool_messages;
 use crate::state::AppState;
 use crate::types::chat::ChatCompletionRequest;
@@ -208,6 +209,8 @@ async fn chat_completions(
         caveman::inject(&state.db, &mut provider_request.messages).await;
         // Ponytail: inject "lazy senior dev" minimalism prompt
         ponytail::inject(&state.db, &mut provider_request.messages).await;
+        // Uncensored: inject permissive system prompt for configured providers
+        uncensored::inject(&state.db, &provider_id, &mut provider_request.messages).await;
     }
 
     // ── Route to handler ──

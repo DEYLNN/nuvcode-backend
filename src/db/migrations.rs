@@ -254,8 +254,8 @@ pub async fn run(pool: &PgPool) -> anyhow::Result<()> {
             api_key TEXT NOT NULL,
             upstream_model TEXT NOT NULL,
             context_length BIGINT NOT NULL DEFAULT 128000,
-            supports_tools BIGINT NOT NULL DEFAULT 0,
-            supports_vision BIGINT NOT NULL DEFAULT 0,
+            supports_tools BOOLEAN NOT NULL DEFAULT false,
+            supports_vision BOOLEAN NOT NULL DEFAULT false,
             is_active BOOLEAN NOT NULL DEFAULT TRUE,
             created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW(), 'YYYY-MM-DD"T"HH24:MI:SS'),
             updated_at TEXT NOT NULL DEFAULT TO_CHAR(NOW(), 'YYYY-MM-DD"T"HH24:MI:SS')
@@ -441,6 +441,21 @@ pub async fn run(pool: &PgPool) -> anyhow::Result<()> {
             mode TEXT NOT NULL DEFAULT 'off',
             proxies TEXT NOT NULL DEFAULT '[]',
             updated_at TEXT NOT NULL DEFAULT TO_CHAR(NOW(), 'YYYY-MM-DD"T"HH24:MI:SS')
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // Per-provider flags (uncensored, etc). OFF by default.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS provider_flags (
+            provider_id TEXT NOT NULL,
+            flag TEXT NOT NULL,
+            enabled BOOLEAN NOT NULL DEFAULT false,
+            updated_at TEXT NOT NULL DEFAULT TO_CHAR(NOW(), 'YYYY-MM-DD"T"HH24:MI:SS'),
+            PRIMARY KEY (provider_id, flag)
         )
         "#,
     )

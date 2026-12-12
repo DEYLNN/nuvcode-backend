@@ -62,6 +62,14 @@ fn providers_routes(state: Arc<AppState>) -> Router {
             "/admin/api/providers/:id/custom-models/:model_id",
             delete(routes::providers::custom_models::api_remove_custom_model_for_provider),
         )
+        .route(
+            "/admin/api/providers/:id/flags",
+            get(routes::providers::flags::api_get_flags),
+        )
+        .route(
+            "/admin/api/providers/:id/flags",
+            post(routes::providers::flags::api_toggle_flag),
+        )
         .with_state(state)
 }
 
