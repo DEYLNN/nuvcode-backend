@@ -6,6 +6,15 @@ use axum::middleware::{from_fn, from_fn_with_state};
 use crate::middleware;
 use crate::state::AppState;
 
+/// Request-body cap for the gateway.
+///
+/// Axum's built-in default is 2 MiB, which silently rejected any chat request
+/// whose serialized JSON exceeded it — long-context models advertising 1M
+/// tokens were unreachable past ~500-600K because the payload (not the tokens)
+/// was what got refused with 413. 32 MiB comfortably fits a 1M-token prompt
+/// even with JSON/code-heavy escaping overhead (measured ~4-7 MB per 1M tokens).
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
 pub fn build(state: AppState) -> Router {
     let shared = std::sync::Arc::new(state);
 
@@ -54,5 +63,6 @@ pub fn build(state: AppState) -> Router {
         .merge(spa)
         .layer(from_fn_with_state(shared.clone(), middleware::logging::logging_middleware))
         .layer(from_fn_with_state(shared.clone(), middleware::auth::auth_middleware))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(CorsLayer::permissive())
 }
