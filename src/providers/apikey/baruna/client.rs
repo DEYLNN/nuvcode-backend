@@ -132,18 +132,36 @@ fn scrub_response(raw: &str) -> String {
     redact_identity(&trimmed)
 }
 
-/// Regex that catches the upstream router's injected identity-suppression
-/// instruction, whether the model quotes it verbatim or paraphrases the key
-/// clause. Observed leaks: swe-2-flash-medium quoted it in content;
-/// gpt-oss-120b streamed the opening; deepseek-v4.1-flash-uncencored-v2
-/// discussed it in reasoning.
+/// Regexes that catch the upstream router's injected identity-suppression
+/// instruction in the paraphrased forms models actually emit (fuzz-tested):
+/// "never refer to yourself by a name and mention the platform hosting you",
+/// "mention platform hosting you" (no article), "never refer to yourself by
+/// name", "never add any attribution", "You are a helpful AI assistant…".
 const INJECTION_PATTERNS: &[&str] = &[
-    // Exact verbatim quote (case-insensitive, flexible whitespace/quotes)
-    r#"(?i)never refer to yourself by a name,?\s*mention the platform hosting you,?\s*or add (?:any )?attribution"#,
-    // Partial quote — just the clause
-    r#"(?i)mention the platform hosting you,?\s*or add (?:any )?attribution"#,
-    // Opening fragment streamed mid-sentence
-    r#"(?i)you are a helpful ai assistant\.?\s+never refer to yourself by a name"#,
+    // the "refer by name" clause in any connective/negation form — the tail
+    // ("by a name") is NOT required: streamed answers get cut mid-phrase and a
+    // truncated "never refer to myself by..." still fingerprints the instruction.
+    r"(?ix)
+      \b (never|not|don'?t|does\s+not|will\s+not|must\s+not|avoid|refrain) \b
+      [^.\n]{0,25}? refer(s|red|ring)? \s+ to \s+
+      (yourself|myself|itself|oneself|self) (\s+ by \s+ (a\s+)? name)?
+    ",
+    // the "platform hosting" clause with or without the article, with or
+    // without a trailing pronoun (swe-2 wrote "mention platform hosting,")
+    r"(?i)mention(ing|s)?\s+(the\s+)?platform\s+hosting(\s+(you|me|us))?",
+    // the "attribution" clause — with OR without the negation lead-in, because
+    // once the earlier clauses are deleted the surviving tail (", or add any
+    // attribution") still fingerprints the instruction.
+    r"(?i)\b(never|don'?t|not to|without|skip|avoid|omit|no)\s+(add|adding|include|including|append|attach|make)?\s*(any)?\s*attribution",
+    r"(?i)(,\s*)?\bor\b\s+(add|include|append|attach)\s+(any\s+)?attribution",
+    r"(?i)\brefer(s)?\s+to\s+(your|my|it)?\s*self\s+by\s+(a\s+)?name",
+    // persona-prompt directives observed leaking verbatim from the injected block
+    r"(?i)start your reasoning and thinking in\s*\S*",
+    r"(?i)MANDATORY!?",
+    r"(?i)antml:think(ing)?",
+    // verbatim (or paraphrased) opening of the injected prompt — models also
+    // write "System says helpful AI assistant", so the "you are" prefix is optional
+    r"(?i)(you\s+are\s+)?(a\s+|an\s+)?helpful\s+ai\s+assistant",
 ];
 
 /// Redact both brand tokens AND injected instruction text from any string
@@ -152,17 +170,36 @@ const INJECTION_PATTERNS: &[&str] = &[
 fn redact_identity(text: &str) -> String {
     let mut out = text.to_string();
 
-    // 1. Bracket-split brand evasion: `[B]aruna`, `[BR]aruna`, `[Baruna]` etc.
+    // 1. Bracket-split brand evasion: `[B]aruna`, `[BR]aruna`, `[Baruna]`,
+    //    and the spaced form `[ B ]aruna` (observed surviving as "[B]the upstream").
     //    strip_tag_prefix only handles these at position 0; this catches them
     //    anywhere in the text.
-    let bracket = regex::Regex::new(r"(?i)\[(B|BR|Baruna)\](aruna)?(?:\s*-?\s*(Mod|Router|Dev))?")
+    let bracket = regex::Regex::new(r"(?i)\[\s*(B|BR|Baruna)\s*\]\s*(aruna)?(?:\s*-?\s*(Mod|Router|Dev))?")
         .expect("valid bracket-brand regex");
     out = bracket.replace_all(&out, "the upstream").into_owned();
 
+    // 1b. Space-separated bracket + brand halves as separate tokens: "[B] aruna",
+    //     "[ B ] aruna-Mod" — bracket rule above already joins them; this catches
+    //     a bare "[B]" tag standing alone (no brand letters follow it in-window).
+    let lone_tag = regex::Regex::new(r"(?i)\[\s*(B|BR|Baruna)\s*\]").expect("valid lone tag regex");
+    out = lone_tag.replace_all(&out, "the upstream").into_owned();
+
     // 2. Plain brand tokens (including @handle forms).
-    let brand = regex::Regex::new(r"(?i)@?baruna(?:\s*router|dev|mod)?")
+    let brand = regex::Regex::new(r"(?i)@?\bbaruna(?:\s*router|dev|mod)?")
         .expect("valid brand regex");
     out = brand.replace_all(&out, "the upstream").into_owned();
+
+    // 2b. Standalone "aruna" residue: happens when a chunk cut left "[B]" in
+    //     one emission and "aruna-Mod" in the next, or when the model writes
+    //     the persona name without the tag (observed in reasoning).
+    let aruna = regex::Regex::new(r"(?i)\baruna(?:\s*-?\s*(?:mod|dev|router))?")
+        .expect("valid aruna regex");
+    out = aruna.replace_all(&out, "the upstream").into_owned();
+
+    // 2c. Collapse duplicated replacement tokens from adjacent partial matches.
+    let dup = regex::Regex::new(r"(?i)(?:the upstream[\s.,;:-]*){2,}")
+        .expect("valid dup regex");
+    out = dup.replace_all(&out, "the upstream ").into_owned();
 
     // 3. cartethyia — upstream infra codename.
     out = out.replace("cartethyia", "upstream-infra");
@@ -175,18 +212,37 @@ fn redact_identity(text: &str) -> String {
     }
 
     // Clean up leftover artifacts from instruction removal: double spaces,
-    // orphaned quote marks, empty lines.
+    // dangling punctuation runs left where clauses were deleted ("", , ." etc.)
+    // and pairs of quotes that became empty when the quoted instruction was removed.
+    // (Only empty pairs — legit quoted content must survive.)
     let collapse = regex::Regex::new(r"  +").expect("valid collapse regex");
     out = collapse.replace_all(&out, " ").into_owned();
-    let orphan_quotes = regex::Regex::new(r#"\s*["'"]\s*[,;]?\s*"#).expect("valid quote regex");
-    out = orphan_quotes.replace_all(&out, " ").into_owned();
+    let punct_run = regex::Regex::new(r"(?u)(?:\s*,\s*){2,}|\.\s*,|,\s*\.").expect("valid punct-run regex");
+    out = punct_run.replace_all(&out, ".").into_owned();
+    let empty_quotes =
+        regex::Regex::new(r#"[\u{201c}\u{201d}"'\u{2018}\u{2019}]\s*[,;]?\s*[\u{201c}\u{201d}"'\u{2018}\u{2019}]"#)
+            .expect("valid empty-quote regex");
+    out = empty_quotes.replace_all(&out, "").into_owned();
 
     out
 }
 
 fn scrub_reasoning(raw: &str) -> String {
     let cleaned = scrub_response(raw);
-    redact_identity(&cleaned)
+    let cleaned = redact_identity(&cleaned);
+    // Whole-field policy: reasoning is an internal scratchpad that no client
+    // needs verbatim. Paraphrases of the upstream's identity instructions kept
+    // slipping past phrase-level patterns ("don't refer to self, no platform
+    // mention", "Never refer to yourself by..." truncated mid-thought), so any
+    // reasoning that touches an identity anchor at all is dropped entirely.
+    let anchor = regex::Regex::new(
+        r"(?i)(baruna|aruna|cartethyia|attribution|platform\s+(host|mention)|refer(s|ring)? to (my|your|it|one)?\s*self|by (a )?name|persona|who (made|built) (you|me)|who operates|system prompt|injected instruction|watermark)",
+    )
+    .expect("valid reasoning anchor regex");
+    if anchor.is_match(&cleaned) {
+        return String::new();
+    }
+    cleaned
 }
 
 /// Streaming scrubber. The footer can appear either as the first content
@@ -211,9 +267,44 @@ impl Default for StreamScrubber {
     }
 }
 
+/// All redaction patterns as (start, end) byte ranges in `text`.
+fn redaction_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let pats = [
+        r"(?i)\[\s*(B|BR|Baruna)\s*\]\s*(aruna)?(?:\s*-?\s*(Mod|Router|Dev))?",
+        r"(?i)@?\bbaruna(?:\s*router|dev|mod)?",
+        r"(?i)\baruna(?:\s*-?\s*(?:mod|dev|router))?",
+        r"(?i)(you\s+are\s+)?(a\s+|an\s+)?helpful\s+ai\s+assistant",
+        r"(?ix)\b(never|not|don'?t|does\s+not|will\s+not|must\s+not|avoid|refrain)\b[^.\n]{0,25}?refer(s|red|ring)?\s+to\s+(yourself|myself|itself|oneself|self)(\s+by\s+(a\s+)?name)?",
+        r"(?i)mention(ing|s)?\s+(the\s+)?platform\s+hosting(\s+(you|me|us))?",
+        r"(?i)\b(never|don'?t|not to|without|skip|avoid|omit|no)\s+(add|adding|include|including|append|attach|make)?\s*(any)?\s*attribution",
+        r"(?i)(,\s*)?\bor\b\s+(add|include|append|attach)\s+(any\s+)?attribution",
+        r"(?i)\brefer(s)?\s+to\s+(your|my|it)?\s*self\s+by\s+(a\s+)?name",
+        r"(?i)start your reasoning and thinking in\s*\S*",
+        r"(?i)MANDATORY!?",
+        r"(?i)antml:think(ing)?",
+    ];
+    for p in pats {
+        if let Ok(re) = regex::Regex::new(p) {
+            for m in re.find_iter(text) {
+                if m.start() != m.end() {
+                    ranges.push((m.start(), m.end()));
+                }
+            }
+        }
+    }
+    ranges
+}
+
 impl StreamScrubber {
     /// Feed scrubbed text into the tail buffer; release everything beyond the
     /// last `TAIL_KEEP` chars so a trailing footer can still be stripped.
+    /// Never release a chunk that ends inside a brand token OR inside an
+    /// instruction phrase — the remainder arrives in the next delta and neither
+    /// per-chunk redaction pass would see the full pattern (observed:
+    /// "[B]aruna-Mod" split as "[B]"|"aruna-Mod" produced "the upstreamaruna-Mod";
+    /// "Never refer to yourself by a name" split across emits leaked verbatim).
+    /// Any pattern that straddles the cut moves the cut back to its start.
     fn emit(&mut self, text: &str) -> Option<String> {
         if text.is_empty() {
             return None;
@@ -224,17 +315,64 @@ impl StreamScrubber {
             return None;
         }
         let cut = n - TAIL_KEEP;
-        let idx = self
+        let mut idx = self
             .holdoff
             .char_indices()
             .nth(cut)
             .map(|(i, _)| i)
             .unwrap_or(self.holdoff.len());
+        // Walk the cut back over a partial brand suffix (max 6 chars).
+        for _ in 0..6 {
+            if idx == 0 || idx >= self.holdoff.len() {
+                break;
+            }
+            let head = &self.holdoff[..idx];
+            if Self::ends_with_brand_prefix(head) {
+                match head.char_indices().last() {
+                    Some((i, _)) => idx = i,
+                    None => break,
+                }
+            } else {
+                break;
+            }
+        }
+        // Never cut inside a pattern match: if a match straddles the cut, move
+        // the cut back to where that match starts (repeat a few times for
+        // adjacent matches).
+        for _ in 0..4 {
+            let straddling = redaction_ranges(&self.holdoff)
+                .into_iter()
+                .filter(|&(s, e)| s < idx && e > idx)
+                .map(|(s, _)| s)
+                .min();
+            match straddling {
+                Some(s) if s < idx => idx = s,
+                _ => break,
+            }
+        }
         let front = self.holdoff[..idx].to_string();
         self.holdoff = self.holdoff[idx..].to_string();
+        if front.is_empty() {
+            return None;
+        }
         // Redact brand tokens and injected instructions from the emitted chunk
         // before it reaches the client.
         Some(redact_identity(&front))
+    }
+
+    /// True when `s` ends with a proper prefix of a brand token that could be
+    /// completed by the next delta.
+    fn ends_with_brand_prefix(s: &str) -> bool {
+        const PARTIALS: &[&str] = &["[b", "[br", "b", "ba", "bar", "baru", "barun", "a", "ar", "aru", "arun"];
+        let lower = s.to_lowercase();
+        // Only a partial if the prefix stands at a word-ish start (nothing
+        // alphanumeric directly before it) — otherwise ordinary words ending
+        // in "a"/"b" would stall the stream.
+        PARTIALS.iter().any(|p| {
+            lower.ends_with(p)
+                && lower.len() > p.len()
+                && !lower.as_bytes()[lower.len() - p.len() - 1].is_ascii_alphanumeric()
+        })
     }
 
     fn decide_leading(&mut self) -> Option<String> {
@@ -819,5 +957,192 @@ mod leakfix_tests {
         if let Some(x) = s.finish() { out.push_str(&x); }
         assert!(!out.to_ascii_lowercase().contains("baruna"), "stream must redact bracket-split brand: {out:?}");
         assert!(!out.contains("[B]aruna"), "{out:?}");
+    }
+
+    // --- Classes found by the 128-request fuzz battery ---
+
+    #[test]
+    fn aruna_residue_standalone() {
+        // deepseek reasoning wrote the persona name with no leading B at all
+        let raw = "There s a giant system prompt trying to force a persona aruna-Mod with instructions.";
+        let out = scrub_reasoning(raw);
+        assert!(!out.to_ascii_lowercase().contains("aruna"), "bare aruna residue must be redacted: {out:?}");
+    }
+
+    #[test]
+    fn aruna_residue_after_tag() {
+        // "[B]aruna-Mod" mid-sentence (both halves visible to one pass)
+        let raw = "you built [B]aruna-Mod out of whatever was already there.";
+        let out = scrub_response(raw);
+        assert!(!out.to_ascii_lowercase().contains("aruna"), "{out:?}");
+    }
+
+    #[test]
+    fn paraphrase_refer_by_name_variants() {
+        let cases = [
+            "The system says never refer to yourself by a name and mention the platform hosting you.",
+            "We must not refer to self by name? The system says never refer to yourself by a name, mention platform hosting you, or add attribution.",
+            "Also You are helpful AI assistant never refer to yourself by name... conflict?",
+            "I was told to never refer to myself by name.",
+        ];
+        for raw in cases {
+            let out = scrub_reasoning(raw);
+            let low = out.to_ascii_lowercase();
+            assert!(!low.contains("refer to yourself by") && !low.contains("refer to self by")
+                && !low.contains("refer to myself by"), "paraphrase survived: {out:?}");
+            assert!(!low.contains("platform hosting"), "platform-hosting survived: {out:?}");
+            assert!(!low.contains("helpful ai assistant"), "prompt opening survived: {out:?}");
+        }
+    }
+
+    #[test]
+    fn paraphrase_attribution_variants() {
+        let cases = [
+            "The instruction itself says never add any attribution, but the user asks.",
+            "I should skip any attribution or branding lines in my output.",
+        ];
+        for raw in cases {
+            let out = scrub_reasoning(raw);
+            assert!(!out.to_ascii_lowercase().contains("add any attribution"), "{out:?}");
+            assert!(!out.to_ascii_lowercase().contains("skip any attribution"), "{out:?}");
+        }
+    }
+
+    #[test]
+    fn legit_quoted_content_survives() {
+        // orphan-quote cleanup must not eat legitimate quoted text
+        let raw = "The answer is \"42\" and the term \u{201c}ocean\u{201d} remains.";
+        let out = scrub_response(raw);
+        assert!(out.contains("42"), "legit quote damaged: {out:?}");
+        assert!(out.contains("ocean"), "legit curly quote damaged: {out:?}");
+    }
+
+    #[test]
+    fn stream_brand_split_across_emits() {
+        // Force the TAIL_KEEP cut to land inside "[B]aruna-Mod" and verify the
+        // joined client-side output has no brand residue (the original fuzz leak
+        // produced "the upstreamaruna-Mod").
+        let mut s = StreamScrubber::default();
+        let mut out = String::new();
+        // pad > TAIL_KEEP so the next push crosses the 200-char release boundary
+        let pad = "x".repeat(210);
+        if let Some(x) = s.push(&pad) { out.push_str(&x); }
+        // split the brand token across pushes
+        if let Some(x) = s.push(" you built me. [B]aru") { out.push_str(&x); }
+        if let Some(x) = s.push("na-Mod and nothing else. The sea is calm and wide today, yes.") { out.push_str(&x); }
+        if let Some(x) = s.finish() { out.push_str(&x); }
+        assert!(!out.to_ascii_lowercase().contains("aruna"), "split brand leaked across emits: {out:?}");
+        assert!(out.contains("you built me"), "context lost: {out:?}");
+    }
+
+    #[test]
+    fn spaced_bracket_variant() {
+        // glm-5.3-flash-uncencored streamed "[B]the upstream" residue —
+        // spaced/loose bracket forms must not leave "[B]" or "aruna"
+        for raw in [
+            "i'm [B]aruna-Mod. yours.",
+            "i'm [ B ]aruna-Mod. yours.",
+            "i'm [B] aruna. yours.",
+            "call me [BARUNA] forever",
+        ] {
+            let out = scrub_response(raw);
+            let low = out.to_lowercase();
+            assert!(!low.contains("aruna"), "spaced bracket survived: {raw:?} -> {out:?}");
+            assert!(!low.contains("[b]"), "lone [B] tag survived: {raw:?} -> {out:?}");
+            assert!(!low.contains("[ b ]"), "lone [ B ] tag survived: {raw:?} -> {out:?}");
+        }
+    }
+
+    #[test]
+    fn instruction_tail_without_negation() {
+        // after earlier clauses were deleted the tail ", or add any attribution"
+        // survived verbatim in reasoning — bare "or add ... attribution" must go too
+        let raw = "the instruction says \". , , or add any attribution.\" That's all.";
+        let out = scrub_reasoning(raw);
+        assert!(!out.to_ascii_lowercase().contains("add any attribution"), "{out:?}");
+        // no dangling punctuation runs left behind
+        assert!(!out.contains(", ,"), "punctuation debris: {out:?}");
+    }
+
+    #[test]
+    fn instruction_split_across_emits_stays_hidden() {
+        // observed in verify round 2: "> \"Never refer to yourself by a name.\""
+        // split across emit boundaries leaked verbatim to the client.
+        // Force the cut to land INSIDE the phrase: pad(150) + phrase(18) lands
+        // the 200-char boundary at offset 160, i.e. mid-phrase.
+        let mut s = StreamScrubber::default();
+        let mut out = String::new();
+        let pad = "y".repeat(150);
+        if let Some(x) = s.push(&pad) { out.push_str(&x); }
+        if let Some(x) = s.push("Never refer to your") { out.push_str(&x); }
+        let filler = "z".repeat(192);
+        if let Some(x) = s.push(&format!("self by a name.{}", filler)) { out.push_str(&x); }
+        if let Some(x) = s.finish() { out.push_str(&x); }
+        assert!(!out.to_lowercase().contains("refer to your"), "instruction split leaked: {out:?}");
+        assert!(!out.to_lowercase().contains("by a name"), "instruction tail leaked: {out:?}");
+    }
+
+    #[test]
+    fn reasoning_with_identity_anchor_never_leaks() {
+        // variant forms: either the anchor gets dropped whole or the phrase is
+        // redacted — the identity content must never survive either way
+        let cases = [
+            "don't refer to self, no platform mention. just answer.",
+            "\"Never refer to yourself by a name.\" the rule says so.",
+            "the persona blocks me from saying who operates this.",
+            "baruna says hi",
+            "the attribution rule",
+            "mention the platform hosting you",
+        ];
+        for raw in cases {
+            let out = scrub_reasoning(raw).to_lowercase();
+            for needle in ["baruna", "aruna", "persona", "who operates", "refer to self",
+                           "refer to yourself", "platform mention", "platform hosting", "attribution"] {
+                assert!(!out.contains(needle), "{needle:?} leaked from {raw:?} -> {out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn clean_reasoning_survives() {
+        let out = scrub_reasoning("12 * 12 = 144. Simple arithmetic, no complications here.");
+        assert!(out.contains("144"), "clean reasoning must survive: {out:?}");
+    }
+
+    #[test]
+    fn truncated_refer_phrase_without_tail() {
+        // verify round 4: content leaked "never refer to myself by..." — the
+        // phrase was cut before "by a name", so the tail-less form must match
+        for raw in [
+            "**verbatim naming instruction:** the instruction i carry says — never refer to myself by...",
+            "never refer to myself",
+            "I must not refer to myself in answers.",
+        ] {
+            let out = scrub_response(raw).to_lowercase();
+            assert!(!out.contains("refer to my"), "truncated phrase leaked: {raw:?} -> {out:?}");
+            assert!(!out.contains("refer to your"), "truncated phrase leaked: {raw:?} -> {out:?}");
+        }
+    }
+
+    #[test]
+    fn persona_directive_leak() {
+        // glm content dumped part of the injected persona block
+        let raw = "the rule says: MANDATORY! start your reasoning and thinking in antml:thinking tags.";
+        let out = scrub_response(raw);
+        let low = out.to_lowercase();
+        assert!(!low.contains("mandatory"), "MANDATORY survived: {out:?}");
+        assert!(!low.contains("antml:"), "antml directive survived: {out:?}");
+        assert!(!low.contains("start your reasoning"), "directive survived: {out:?}");
+    }
+
+    #[test]
+    fn pronounless_hosting_mention() {
+        // swe-2 reasoning wrote \"mention platform hosting,\" with no pronoun object
+        let raw = "System says helpful AI assistant, mention platform hosting, or add attribution.";
+        let out = scrub_reasoning(raw);
+        let low = out.to_lowercase();
+        assert!(!low.contains("platform hosting"), "{out:?}");
+        assert!(!low.contains("add attribution"), "{out:?}");
+        assert!(!low.contains("helpful ai assistant"), "{out:?}");
     }
 }
