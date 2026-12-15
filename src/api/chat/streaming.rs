@@ -172,7 +172,7 @@ pub(crate) async fn handle_streaming(
                             }
                             let err_json = serde_json::json!({
                                 "error": {
-                                    "message": e.to_string(),
+                                    "message": crate::error::sanitize_provider_error(&e.to_string()),
                                     "type": "stream_error",
                                     "code": "stream_error"
                                 }

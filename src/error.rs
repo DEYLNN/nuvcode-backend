@@ -174,7 +174,8 @@ impl IntoResponse for GatewayError {
             _ => None,
         };
 
-        let (message, code, suggestion) = match &self {
+        let (message, code, suggestion) = {
+            let (m, c, s): (String, String, _) = match &self {
             Self::ProviderHttpError { status: s, body, provider, .. } => {
                 let code = format!("provider_http_{}", s);
                 let clean_msg = clean_upstream_error_body(body, provider);
@@ -205,6 +206,8 @@ impl IntoResponse for GatewayError {
                 (format!("Provider `{}` is disabled. Enable it in /admin/settings", p), code_prefix.to_string(), None)
             }
             _ => (self.to_string(), code_prefix.to_string(), None),
+            };
+            (sanitize_provider_error(&m), c, s)
         };
 
         tracing::warn!(
@@ -240,12 +243,12 @@ fn clean_upstream_error_body(body: &str, provider: &str) -> String {
         // Recursively search for "message" field
         if let Some(msg) = extract_json_error_message(&parsed) {
             let truncated = if msg.len() > 200 { format!("{}...", &msg[..200]) } else { msg };
-            return format!("[{}] {}", provider, truncated);
+            return sanitize_provider_error(&format!("[{}] {}", provider, truncated));
         }
         // Try "error" as string
         if let Some(msg) = parsed.get("error").and_then(|v| v.as_str()) {
             let truncated = if msg.len() > 200 { format!("{}...", &msg[..200]) } else { msg.to_string() };
-            return format!("[{}] {}", provider, truncated);
+            return sanitize_provider_error(&format!("[{}] {}", provider, truncated));
         }
     }
 
@@ -255,7 +258,29 @@ fn clean_upstream_error_body(body: &str, provider: &str) -> String {
     if cleaned.contains("<!DOCTYPE") || cleaned.contains("<html") {
         return format!("[{}] Upstream returned an HTML error page (HTTP). Check provider status.", provider);
     }
-    format!("[{}] {}", provider, cleaned)
+    sanitize_provider_error(&format!("[{}] {}", provider, cleaned))
+}
+
+/// Redact internal provider-brand / upstream-infra tokens from any error string
+/// before it reaches a client (HTTP response or SSE error frame). These names
+/// leak the identity of the upstream infrastructure that the gateway fronts.
+pub fn sanitize_provider_error(message: &str) -> String {
+    let mut out = message.to_string();
+    let brand = regex::Regex::new(
+        r"(?i)baruna(?:\s*router|dev)?|@baruna(?:router|dev)?|cartethyia",
+    )
+        .expect("valid provider-brand regex");
+    out = brand.replace_all(&out, "the upstream").into_owned();
+    // Strip upstream requestId / origin infra fields that slip through when the
+    // error body is re-wrapped (e.g. "[brna] Upstream HTTP 404: {json with
+    // origin/requestId}" parsed as plain text). Field-level redaction catches
+    // them even outside the JSON parse path.
+    if let Ok(re) = regex::Regex::new(
+        r#""(origin|requestId|request_id|details)"\s*:\s*(?:"[^"]*"|\{[^}]*\})\s*,?"#,
+    ) {
+        out = re.replace_all(&out, "").to_string();
+    }
+    out
 }
 
 fn extract_json_error_message(value: &serde_json::Value) -> Option<String> {
@@ -322,6 +347,26 @@ mod tests {
         let (s, _, c) = e.parts();
         assert_eq!(s, StatusCode::UNAUTHORIZED);
         assert_eq!(c, "missing_authorization");
+    }
+
+    #[test]
+    fn provider_error_sanitizer_redacts_brand_and_upstream_metadata() {
+        let raw = "[brna] Upstream HTTP 404: {\"error\":{\"origin\":\"cartethyia\",\"requestId\":\"secret-id\",\"message\":\"Baruna Router unavailable\"}}";
+        let clean = sanitize_provider_error(raw);
+        assert!(!clean.to_ascii_lowercase().contains("baruna"), "{clean}");
+        assert!(!clean.to_ascii_lowercase().contains("cartethyia"), "{clean}");
+        assert!(!clean.contains("secret-id"), "{clean}");
+    }
+
+    #[test]
+    fn provider_http_body_sanitized_before_response() {
+        let clean = clean_upstream_error_body(
+            r#"{"error":{"origin":"cartethyia","requestId":"abc","message":"Baruna Router temporarily unavailable"}}"#,
+            "brna",
+        );
+        assert!(!clean.to_ascii_lowercase().contains("baruna"), "{clean}");
+        assert!(!clean.to_ascii_lowercase().contains("cartethyia"), "{clean}");
+        assert!(!clean.contains("abc"), "{clean}");
     }
 
     #[test]

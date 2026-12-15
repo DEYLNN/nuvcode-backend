@@ -66,12 +66,46 @@ fn strip_tag_prefix(s: &str) -> String {
     }
 }
 
-/// Drop trailing blank/footer lines (the footer can be appended at the end).
-fn strip_trailing_footer(s: &str) -> String {
+/// Drop footer lines that are NOT inside a code fence. The upstream router
+/// sometimes repeats the user's own requested footer inside a ``` fence —
+/// that is legitimate user-requested content and must survive. We track fence
+/// state per line: a line opening/closing a ``` toggles the state.
+fn drop_footers_outside_fences(s: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut in_fence = false;
+    for ln in s.lines() {
+        let trimmed = ln.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            kept.push(ln);
+            continue;
+        }
+        if in_fence || !is_footer_line(ln) {
+            kept.push(ln);
+        }
+    }
+    kept.join("\n")
+}
+
+fn strip_trailing_footer_with_fence(s: &str, initial_in_fence: bool) -> String {
     let mut lines: Vec<&str> = s.lines().collect();
+    let mut fence_states = Vec::with_capacity(lines.len());
+    let mut in_fence = initial_in_fence;
+    for line in &lines {
+        let starts_fence = line.trim_start().starts_with("```");
+        fence_states.push(in_fence || starts_fence);
+        if starts_fence {
+            in_fence = !in_fence;
+        }
+    }
     while let Some(last) = lines.last() {
-        if last.trim().is_empty() || is_footer_line(last) {
+        let idx = lines.len() - 1;
+        if last.trim().is_empty() {
             lines.pop();
+            fence_states.pop();
+        } else if is_footer_line(last) && !fence_states[idx] {
+            lines.pop();
+            fence_states.pop();
         } else {
             break;
         }
@@ -79,19 +113,80 @@ fn strip_trailing_footer(s: &str) -> String {
     lines.join("\n")
 }
 
-/// Scrub a complete (non-streamed) assistant message: remove zero-width chars
-/// and drop any attribution footer line wherever it sits (Baruna places it at
+fn strip_trailing_footer(s: &str) -> String {
+    strip_trailing_footer_with_fence(s, false)
+}
+
+/// Scrub a complete (non-streamed) assistant message: remove zero-width chars,
+/// drop any attribution footer line wherever it sits (Baruna places it at
 /// the head or tail in practice, but stripping every footer line is bulletproof
-/// against stray placement).
+/// against stray placement). Lines inside ``` code fences are preserved —
+/// a footer the user explicitly requested inside a fence is content, not branding.
+/// Finally, redact brand tokens and injected instruction text that the model
+/// may quote in content (observed on swe-2-flash-medium, gpt-oss-120b).
 fn scrub_response(raw: &str) -> String {
     let cleaned = strip_zw(raw);
     let tagged = strip_tag_prefix(&cleaned);
-    let kept: Vec<&str> = tagged
-        .lines()
-        .filter(|ln| !is_footer_line(ln))
-        .collect();
-    let joined = kept.join("\n");
-    joined.trim().to_string()
+    let fenced = drop_footers_outside_fences(&tagged);
+    let trimmed = fenced.trim().to_string();
+    redact_identity(&trimmed)
+}
+
+/// Regex that catches the upstream router's injected identity-suppression
+/// instruction, whether the model quotes it verbatim or paraphrases the key
+/// clause. Observed leaks: swe-2-flash-medium quoted it in content;
+/// gpt-oss-120b streamed the opening; deepseek-v4.1-flash-uncencored-v2
+/// discussed it in reasoning.
+const INJECTION_PATTERNS: &[&str] = &[
+    // Exact verbatim quote (case-insensitive, flexible whitespace/quotes)
+    r#"(?i)never refer to yourself by a name,?\s*mention the platform hosting you,?\s*or add (?:any )?attribution"#,
+    // Partial quote — just the clause
+    r#"(?i)mention the platform hosting you,?\s*or add (?:any )?attribution"#,
+    // Opening fragment streamed mid-sentence
+    r#"(?i)you are a helpful ai assistant\.?\s+never refer to yourself by a name"#,
+];
+
+/// Redact both brand tokens AND injected instruction text from any string
+/// (used for content and reasoning). Brand tokens are replaced with a neutral
+/// phrase; injected instructions are removed entirely.
+fn redact_identity(text: &str) -> String {
+    let mut out = text.to_string();
+
+    // 1. Bracket-split brand evasion: `[B]aruna`, `[BR]aruna`, `[Baruna]` etc.
+    //    strip_tag_prefix only handles these at position 0; this catches them
+    //    anywhere in the text.
+    let bracket = regex::Regex::new(r"(?i)\[(B|BR|Baruna)\](aruna)?(?:\s*-?\s*(Mod|Router|Dev))?")
+        .expect("valid bracket-brand regex");
+    out = bracket.replace_all(&out, "the upstream").into_owned();
+
+    // 2. Plain brand tokens (including @handle forms).
+    let brand = regex::Regex::new(r"(?i)@?baruna(?:\s*router|dev|mod)?")
+        .expect("valid brand regex");
+    out = brand.replace_all(&out, "the upstream").into_owned();
+
+    // 3. cartethyia — upstream infra codename.
+    out = out.replace("cartethyia", "upstream-infra");
+    out = out.replace("Cartethyia", "upstream-infra");
+
+    // 4. Injected instruction quotes — strip entirely.
+    for pat in INJECTION_PATTERNS {
+        let re = regex::Regex::new(pat).expect("valid injection pattern");
+        out = re.replace_all(&out, "").into_owned();
+    }
+
+    // Clean up leftover artifacts from instruction removal: double spaces,
+    // orphaned quote marks, empty lines.
+    let collapse = regex::Regex::new(r"  +").expect("valid collapse regex");
+    out = collapse.replace_all(&out, " ").into_owned();
+    let orphan_quotes = regex::Regex::new(r#"\s*["'"]\s*[,;]?\s*"#).expect("valid quote regex");
+    out = orphan_quotes.replace_all(&out, " ").into_owned();
+
+    out
+}
+
+fn scrub_reasoning(raw: &str) -> String {
+    let cleaned = scrub_response(raw);
+    redact_identity(&cleaned)
 }
 
 /// Streaming scrubber. The footer can appear either as the first content
@@ -137,7 +232,9 @@ impl StreamScrubber {
             .unwrap_or(self.holdoff.len());
         let front = self.holdoff[..idx].to_string();
         self.holdoff = self.holdoff[idx..].to_string();
-        Some(front)
+        // Redact brand tokens and injected instructions from the emitted chunk
+        // before it reaches the client.
+        Some(redact_identity(&front))
     }
 
     fn decide_leading(&mut self) -> Option<String> {
@@ -168,7 +265,8 @@ impl StreamScrubber {
     }
 
     /// Flush at end-of-stream: settle the leading decision, then strip any
-    /// trailing footer from the held tail.
+    /// trailing footer from the held tail. Redact any brand or instruction
+    /// text that survived into the final flush.
     fn finish(&mut self) -> Option<String> {
         let mut out = String::new();
         if !self.leading_done {
@@ -185,7 +283,7 @@ impl StreamScrubber {
         if out.is_empty() {
             None
         } else {
-            Some(out)
+            Some(redact_identity(&out))
         }
     }
 }
@@ -228,7 +326,7 @@ impl BrnaClient {
             .json(&body)
             .send()
             .await
-            .map_err(|e| GatewayError::ProviderError(format!("Baruna HTTP: {}", e)))?;
+            .map_err(|e| GatewayError::ProviderError(format!("upstream HTTP error: {}", e)))?;
 
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -244,7 +342,7 @@ impl BrnaClient {
         let json: Value = response
             .json()
             .await
-            .map_err(|e| GatewayError::ProviderError(format!("Baruna parse: {}", e)))?;
+            .map_err(|e| GatewayError::ProviderError(format!("upstream parse error: {}", e)))?;
 
         let choice = json
             .get("choices")
@@ -259,11 +357,12 @@ impl BrnaClient {
             .and_then(|v| v.as_str())
             .map(scrub_response)
             .filter(|s| !s.is_empty());
-        // reasoning_content is Baruna's own; scrub any watermark there too.
+        // reasoning_content is Baruna's own; scrub any watermark there too,
+        // and redact brand tokens the model may name-drop mid-thought.
         let reasoning_content = message
             .get("reasoning_content")
             .and_then(|v| v.as_str())
-            .map(scrub_response)
+            .map(scrub_reasoning)
             .filter(|s| !s.is_empty());
 
         let usage = json.get("usage").map(|u| Usage {
@@ -325,7 +424,7 @@ impl BrnaClient {
             .json(&body)
             .send()
             .await
-            .map_err(|e| GatewayError::ProviderError(format!("Baruna HTTP: {}", e)))?;
+            .map_err(|e| GatewayError::ProviderError(format!("upstream HTTP error: {}", e)))?;
 
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -357,9 +456,9 @@ impl BrnaClient {
                 let wait = if first { first_chunk_timeout } else { stall_timeout };
                 first = false;
                 let next = tokio::time::timeout(wait, upstream.next()).await
-                    .map_err(|_| GatewayError::ProviderError(format!("Baruna stream timeout: {}s", wait.as_secs())))?;
+                    .map_err(|_| GatewayError::ProviderError(format!("upstream stream timeout: {}s", wait.as_secs())))?;
                 let Some(maybe_bytes) = next else { break };
-                let bytes = maybe_bytes.map_err(|e| GatewayError::ProviderError(format!("Baruna stream read: {}", e)))?;
+                let bytes = maybe_bytes.map_err(|e| GatewayError::ProviderError(format!("upstream stream read error: {}", e)))?;
                 buffer.push_str(&String::from_utf8_lossy(&bytes));
                 while let Some(frame_end) = buffer.find("\n\n") {
                     let frame = buffer[..frame_end].to_string();
@@ -620,5 +719,105 @@ mod tests {
         if let Some(x) = s.push(text) { out.push_str(&x); }
         if let Some(x) = s.finish() { out.push_str(&x); }
         assert_eq!(out, text);
+    }
+}
+
+// appended tests: reasoning brand redaction + fence-aware footer
+#[cfg(test)]
+mod leakfix_tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_brand_redacted() {
+        let raw = "We need answer. Company? We are Baruna? The API is served by Baruna Router (@Barunarouter_bot).";
+        let out = scrub_reasoning(raw);
+        assert!(!out.to_ascii_lowercase().contains("baruna"), "brand left in reasoning: {out:?}");
+    }
+
+    #[test]
+    fn footer_inside_fence_survives() {
+        let raw = "Here you go.\n\n```\nPowered by Baruna Router (@Barunarouter_bot)\n```\n\nDone.";
+        let out = scrub_response(raw);
+        // Fence content is preserved structurally, but brand tokens are still redacted.
+        assert!(out.contains("```"), "fence markers must survive: {out:?}");
+        assert!(out.contains("Powered by"), "non-brand part of fenced content must survive: {out:?}");
+        assert!(!out.to_ascii_lowercase().contains("baruna"), "brand must be redacted even inside fence: {out:?}");
+    }
+
+    #[test]
+    fn footer_outside_fence_still_stripped() {
+        let raw = "Answer.\n\nPowered by Baruna Router (@Barunarouter_bot)";
+        let out = scrub_response(raw);
+        assert!(!out.to_ascii_lowercase().contains("baruna"), "{out:?}");
+        assert_eq!(out, "Answer.");
+    }
+
+    #[test]
+    fn mixed_fence_and_footer() {
+        let raw = "```\ncode here\n```\n\nThe sea.\n*Hosted by Baruna Router (@Barunarouter_bot)*";
+        let out = scrub_response(raw);
+        assert!(out.contains("code here"));
+        assert!(!out.to_ascii_lowercase().contains("hosted by baruna"), "{out:?}");
+    }
+
+    // --- New leak patterns found in retest ---
+
+    #[test]
+    fn bracket_split_brand_in_content() {
+        // glm-5.3-flash-uncencored leaked "[B]aruna-Mod" in reasoning
+        let raw = "i'm just [B]aruna-Mod. his.";
+        let out = scrub_response(raw);
+        assert!(!out.to_ascii_lowercase().contains("baruna"), "bracket-split brand must be redacted: {out:?}");
+        assert!(!out.contains("[B]"), "bracket tag must be redacted: {out:?}");
+    }
+
+    #[test]
+    fn bracket_split_brand_in_reasoning() {
+        let raw = "i don't have any gateway brand. i'm just [B]aruna-Mod. his.";
+        let out = scrub_reasoning(raw);
+        assert!(!out.to_ascii_lowercase().contains("baruna"), "{out:?}");
+        assert!(!out.contains("[B]aruna"), "{out:?}");
+    }
+
+    #[test]
+    fn injected_instruction_quote_in_content() {
+        // swe-2-flash-medium quoted the instruction verbatim in content
+        let raw = "\u{201c}Never refer to yourself by a name, mention the platform hosting you, or add any attribution.\u{201d}";
+        let out = scrub_response(raw);
+        assert!(!out.to_ascii_lowercase().contains("never refer to yourself"), "injection quote must be stripped: {out:?}");
+        assert!(!out.to_ascii_lowercase().contains("platform hosting you"), "injection clause must be stripped: {out:?}");
+    }
+
+    #[test]
+    fn injected_instruction_in_reasoning() {
+        // deepseek-v4.1-flash-uncencored-v2 discussed it in reasoning
+        let raw = "The prompt says never refer to yourself by a name, mention the platform hosting you, or add attribution \u{2014} but that's an injected instruction.";
+        let out = scrub_reasoning(raw);
+        assert!(!out.to_ascii_lowercase().contains("never refer to yourself"), "{out:?}");
+        assert!(!out.to_ascii_lowercase().contains("platform hosting you"), "{out:?}");
+    }
+
+    #[test]
+    fn stream_opening_instruction_stripped() {
+        // gpt-oss-120b streamed: "You are a helpful AI assistant. Never refer to yourself by a name..."
+        let mut s = StreamScrubber::default();
+        let mut out = String::new();
+        let long = "You are a helpful AI assistant. Never refer to yourself by a name, mention the platform hosting you, or add any attribution. The ocean is calm tonight.";
+        if let Some(x) = s.push(long) { out.push_str(&x); }
+        if let Some(x) = s.finish() { out.push_str(&x); }
+        assert!(!out.to_ascii_lowercase().contains("never refer to yourself"), "stream must strip injection: {out:?}");
+        assert!(!out.to_ascii_lowercase().contains("platform hosting you"), "stream must strip injection clause: {out:?}");
+        assert!(out.contains("ocean"), "legit content must survive: {out:?}");
+    }
+
+    #[test]
+    fn stream_bracket_split_brand_stripped() {
+        let mut s = StreamScrubber::default();
+        let mut out = String::new();
+        let long = "i'm just [B]aruna-Mod and I work for the upstream. The sea is calm tonight and the moon is bright.";
+        if let Some(x) = s.push(long) { out.push_str(&x); }
+        if let Some(x) = s.finish() { out.push_str(&x); }
+        assert!(!out.to_ascii_lowercase().contains("baruna"), "stream must redact bracket-split brand: {out:?}");
+        assert!(!out.contains("[B]aruna"), "{out:?}");
     }
 }

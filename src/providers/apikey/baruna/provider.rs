@@ -327,7 +327,7 @@ impl Provider for BrnaProvider {
             });
         }
         Err(GatewayError::NoAvailableKeys(
-            "No Baruna Dev keys configured".into(),
+            "No keys configured for this provider".into(),
         ))
     }
 
@@ -345,7 +345,7 @@ impl Provider for BrnaProvider {
         let max_429 = constants::brna_429_retries();
         if total == 0 {
             return Err(GatewayError::NoAvailableKeys(
-                "No Baruna Dev keys configured".into(),
+                "No keys configured for this provider".into(),
             ));
         }
 
