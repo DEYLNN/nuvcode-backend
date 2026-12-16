@@ -176,6 +176,9 @@ impl IntoResponse for GatewayError {
 
         let (message, code, suggestion) = {
             let (m, c, s): (String, String, _) = match &self {
+            Self::ProviderHttpError { status, provider, .. } if provider == "bjt" => {
+                (bjt_public_error(*status).into(), format!("provider_http_{status}"), None)
+            }
             Self::ProviderHttpError { status: s, body, provider, .. } => {
                 let code = format!("provider_http_{}", s);
                 let clean_msg = clean_upstream_error_body(body, provider);
@@ -229,6 +232,16 @@ impl IntoResponse for GatewayError {
         };
 
         (status, Json(body)).into_response()
+    }
+}
+
+pub(crate) fn bjt_public_error(status: u16) -> &'static str {
+    match status {
+        400 | 422 => "The model could not process this request. Check the input and try again.",
+        404 => "This model is currently unavailable.",
+        429 => "The model is rate limited. Wait before retrying.",
+        408 | 504 => "The model took too long to respond. Try again later.",
+        _ => "The model is temporarily unavailable. Try again later.",
     }
 }
 
@@ -367,6 +380,23 @@ mod tests {
         assert!(!clean.to_ascii_lowercase().contains("baruna"), "{clean}");
         assert!(!clean.to_ascii_lowercase().contains("cartethyia"), "{clean}");
         assert!(!clean.contains("abc"), "{clean}");
+    }
+
+    #[tokio::test]
+    async fn bjt_http_errors_do_not_expose_upstream_details() {
+        let response = GatewayError::ProviderHttpError {
+            status: 429,
+            body: r#"{"message":"fake-upstream.example","requestId":"private-id"}"#.into(),
+            provider: "bjt".into(),
+            key_id: Some("internal-key-id".into()),
+        }.into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["error"]["code"], "provider_http_429");
+        assert_eq!(value["error"]["message"], "The model is rate limited. Wait before retrying.");
+        assert!(value["error"].get("suggestion").is_none());
+        assert!(!String::from_utf8_lossy(&body).contains("private-id"));
     }
 
     #[test]

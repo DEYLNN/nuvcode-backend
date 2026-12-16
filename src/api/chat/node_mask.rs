@@ -18,6 +18,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::types::chat::{ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse};
+use crate::providers::apikey::bajingan::mapper::sanitize_identity_text;
 
 /// Where a masked alias gets its identity from.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,23 +88,31 @@ impl MaskProfile {
         );
     }
 
-    /// Rewrite identity strings in visible text. Reasoning is never passed here.
     pub fn scrub(&self, text: &str) -> String {
-        let mut out = text.to_string();
+        // Alias mappings first: they turn internal/backend names into the alias
+        // identity, which must survive the generic identity scrub below.
+        let mut mapped = text.to_string();
         for (from, to) in &self.identity_map {
-            if !from.is_empty() && out.contains(from.as_str()) {
-                out = out.replace(from.as_str(), to);
+            if from.is_empty() {
+                continue;
             }
+            let replacement = if to.is_empty() { &self.identity_name } else { to };
+            mapped = mapped.replace(from.as_str(), replacement);
         }
-        // The alias' own identity must never be contradicted by the backend name.
-        if !self.identity_name.is_empty() {
-            for backend in &self.identity_map {
-                if backend.1.is_empty() {
-                    out = out.replace(backend.0.as_str(), &self.identity_name);
-                }
-            }
+        let clean = sanitize_identity_text(&mapped);
+        if clean.is_empty() && !mapped.trim().is_empty() {
+            return String::new();
         }
-        out
+        clean
+    }
+
+    /// Scrub tool-call arguments so a masked alias can never leak the backend
+    /// identity through a function call the model emits.
+    pub fn scrub_tool_calls(&self, calls: &mut Vec<crate::types::chat::ToolCall>) {
+        for call in calls.iter_mut() {
+            call.function.arguments = self.scrub(&call.function.arguments);
+        }
+        calls.retain(|call| !call.function.arguments.trim().is_empty());
     }
 
     /// Neutral completion id so the upstream family cannot be fingerprinted.
@@ -130,6 +139,9 @@ impl MaskProfile {
             if let Some(reasoning) = choice.message.reasoning_content.as_mut() {
                 *reasoning = self.scrub(reasoning);
             }
+            if let Some(calls) = choice.message.tool_calls.as_mut() {
+                self.scrub_tool_calls(calls);
+            }
         }
     }
 
@@ -146,6 +158,15 @@ impl MaskProfile {
             }
             if let Some(reasoning) = choice.delta.reasoning_content.as_mut() {
                 *reasoning = self.scrub(reasoning);
+            }
+            if let Some(calls) = choice.delta.tool_calls.as_mut() {
+                for call in calls.iter_mut() {
+                    if let Some(function) = call.function.as_mut() {
+                        if let Some(arguments) = function.arguments.as_mut() {
+                            *arguments = self.scrub(arguments);
+                        }
+                    }
+                }
             }
         }
     }

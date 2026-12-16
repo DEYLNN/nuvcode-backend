@@ -79,7 +79,7 @@ impl BjtProvider {
                 );
                 Err(GatewayError::ProviderHttpError {
                     status: 429,
-                    body: reason,
+                    body: crate::error::bjt_public_error(429).into(),
                     provider: constants::PROVIDER_ID.to_string(),
                     key_id: None,
                 })
@@ -170,7 +170,7 @@ impl Provider for BjtProvider {
             });
         }
         Err(GatewayError::NoAvailableKeys(
-            "No Bajingan Tech keys configured".into(),
+            "No keys configured for this provider".into(),
         ))
     }
 
@@ -188,7 +188,7 @@ impl Provider for BjtProvider {
         let total = self.keys.total_count();
         if total == 0 {
             return Err(GatewayError::NoAvailableKeys(
-                "No Bajingan Tech keys configured".into(),
+                "No keys configured for this provider".into(),
             ));
         }
         for _ in 0..total {
