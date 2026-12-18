@@ -324,6 +324,24 @@ pub async fn run(pool: &PgPool) -> anyhow::Result<()> {
     .execute(pool)
     .await?;
 
+    // A workspace-wide ordered backup ladder, shared by Devora model routes.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS workspace_backup (\
+            workspace TEXT PRIMARY KEY,\
+            tiers TEXT NOT NULL DEFAULT '[]',\
+            updated_at TEXT NOT NULL DEFAULT TO_CHAR(NOW(), 'YYYY-MM-DD\"T\"HH24:MI:SS')\
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    // Existing and new routes use the workspace backup unless explicitly opted out.
+    sqlx::query(
+        "ALTER TABLE combos ADD COLUMN IF NOT EXISTS use_backup BOOLEAN NOT NULL DEFAULT TRUE",
+    )
+    .execute(pool)
+    .await?;
+
     // Outbound proxies — optional egress hops for providers.
     // `scheme` is the protocol spoken *to the proxy*: http (CONNECT),
     // https (TLS to proxy, e.g. URnetwork hosted proxies) or socks5.

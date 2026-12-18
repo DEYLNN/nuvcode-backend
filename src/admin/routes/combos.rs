@@ -9,6 +9,8 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 
+fn default_true() -> bool { true }
+
 #[derive(Deserialize)]
 pub struct CreateComboRequest {
     pub name: String,
@@ -18,7 +20,10 @@ pub struct CreateComboRequest {
     /// page creates combos with workspace = "devora".
     #[serde(default)]
     pub workspace: Option<String>,
-    /// Optional namespace: when set, the combo is exposed as `<node>/<alias>`
+    /// Enable the workspace-wide backup ladder after this route's primary tiers fail.
+    #[serde(default = "default_true")]
+    pub use_backup: bool,
+    /// Optional node namespace.
     /// instead of only `combo/<name>`. The same alias may exist on many nodes.
     #[serde(default)]
     pub node: Option<String>,
@@ -47,6 +52,7 @@ pub struct ComboResponse {
     pub alias: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    pub use_backup: bool,
 }
 
 /// List all combos
@@ -57,9 +63,9 @@ pub async fn api_list_combos(
     let workspace = q.workspace.unwrap_or_else(|| "main".to_string());
     let rows = sqlx::query_as::<
         _,
-        (String, String, String, String, bool, i64, String, String, String, Option<String>, Option<String>),
+        (String, String, String, String, bool, i64, String, String, String, Option<String>, Option<String>, bool),
     >(
-        "SELECT id, name, strategy, tiers, is_active, min_context, created_at, updated_at, workspace, node, alias \
+        "SELECT id, name, strategy, tiers, is_active, min_context, created_at, updated_at, workspace, node, alias, use_backup \
          FROM combos WHERE workspace = $1 AND ($2::text IS NULL OR node = $2) ORDER BY node NULLS FIRST, created_at DESC"
     )
     .bind(&workspace)
@@ -68,17 +74,43 @@ pub async fn api_list_combos(
     .await
     .unwrap_or_default()
     .into_iter()
-    .map(|(id, name, strategy, tiers_str, active, min_ctx, created, updated, ws, node, alias)| {
+    .map(|(id, name, strategy, tiers_str, active, min_ctx, created, updated, ws, node, alias, use_backup)| {
         let tiers: Vec<String> = serde_json::from_str(&tiers_str).unwrap_or_default();
         ComboResponse {
             id, name, strategy, tiers,
             is_active: active, min_context: min_ctx,
             workspace: ws, node, alias,
-            created_at: created, updated_at: updated,
+            created_at: created, updated_at: updated, use_backup,
         }
     })
     .collect();
     Json(rows)
+}
+
+
+#[derive(Deserialize)]
+pub struct WorkspaceBackupRequest { pub tiers: Vec<String> }
+
+pub async fn api_get_workspace_backup(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let tiers = sqlx::query_scalar::<_, String>("SELECT tiers FROM workspace_backup WHERE workspace = 'devora'")
+        .fetch_optional(&state.db).await.ok().flatten()
+        .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok()).unwrap_or_default();
+    Json(serde_json::json!({"workspace":"devora","tiers":tiers}))
+}
+
+pub async fn api_set_workspace_backup(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<WorkspaceBackupRequest>,
+) -> Json<serde_json::Value> {
+    let mut seen = std::collections::HashSet::new();
+    let tiers: Vec<String> = req.tiers.into_iter().map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty() && v.contains('/') && seen.insert(v.clone())).collect();
+    let tiers_json = serde_json::to_string(&tiers).unwrap_or_else(|_| "[]".into());
+    match sqlx::query("INSERT INTO workspace_backup (workspace, tiers) VALUES ('devora', $1) ON CONFLICT (workspace) DO UPDATE SET tiers = EXCLUDED.tiers, updated_at = NOW()")
+        .bind(&tiers_json).execute(&state.db).await {
+        Ok(_) => Json(serde_json::json!({"ok":true,"workspace":"devora","tiers":tiers})),
+        Err(e) => Json(serde_json::json!({"ok":false,"error":e.to_string()})),
+    }
 }
 
 #[derive(Deserialize)]
@@ -226,8 +258,8 @@ pub async fn api_create_combo(
     }
 
     let result = sqlx::query(
-        "INSERT INTO combos (id, name, strategy, tiers, min_context, workspace, node, alias) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO combos (id, name, strategy, tiers, min_context, workspace, node, alias, use_backup) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(&id)
     .bind(&name)
@@ -237,6 +269,7 @@ pub async fn api_create_combo(
     .bind(&workspace)
     .bind(&node)
     .bind(&alias)
+    .bind(req.use_backup)
     .execute(&state.db)
     .await;
 
@@ -310,7 +343,7 @@ pub async fn api_update_combo(
     }
 
     let result = sqlx::query(
-        "UPDATE combos SET name = $1, strategy = $2, tiers = $3, min_context = $4, workspace = $5, node = $6, alias = $7, updated_at = NOW() WHERE id = $8"
+        "UPDATE combos SET name = $1, strategy = $2, tiers = $3, min_context = $4, workspace = $5, node = $6, alias = $7, use_backup = $8, updated_at = NOW() WHERE id = $9"
     )
     .bind(&name)
     .bind(&strategy)
@@ -319,6 +352,7 @@ pub async fn api_update_combo(
     .bind(&workspace)
     .bind(&node)
     .bind(&alias)
+    .bind(req.use_backup)
     .bind(&id)
     .execute(&state.db)
     .await;

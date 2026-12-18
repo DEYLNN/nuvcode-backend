@@ -285,6 +285,14 @@ fn combos_routes(state: Arc<AppState>) -> Router {
             post(routes::combos::api_toggle_combo),
         )
         .route(
+            "/admin/api/workspace-backup",
+            get(routes::combos::api_get_workspace_backup),
+        )
+        .route(
+            "/admin/api/workspace-backup",
+            post(routes::combos::api_set_workspace_backup),
+        )
+        .route(
             "/admin/api/workspace-nodes",
             get(routes::combos::api_list_nodes),
         )

@@ -27,11 +27,13 @@ struct ComboConfig {
     node: Option<String>,
     route: String,
     workspace: Option<String>,
+    use_backup: bool,
+    backup_tiers: Vec<String>,
 }
 
 async fn fetch_combo(db: &sqlx::PgPool, combo_name: &str) -> Result<ComboConfig, GatewayError> {
-    let row = sqlx::query_as::<_, (String, String, bool, i64, Option<String>, Option<String>, Option<String>, Option<String>, bool, String, Option<String>, Option<String>)>(
-        "SELECT tiers, strategy, is_active, min_context, alias, identity_name, system_prompt, identity_map, sanitize_errors, name, workspace, node \
+    let row = sqlx::query_as::<_, (String, String, bool, i64, Option<String>, Option<String>, Option<String>, Option<String>, bool, String, Option<String>, Option<String>, bool)>(
+        "SELECT tiers, strategy, is_active, min_context, alias, identity_name, system_prompt, identity_map, sanitize_errors, name, workspace, node, use_backup \
          FROM combos WHERE name = $1 OR id = $2"
     )
     .bind(combo_name)
@@ -57,6 +59,7 @@ async fn fetch_combo(db: &sqlx::PgPool, combo_name: &str) -> Result<ComboConfig,
         actual_name,
         workspace,
         node,
+        use_backup,
     ) = row;
     // Only node aliases (alias set) can be masked; plain combos leave it `None`.
     let mask = if is_active {
@@ -99,6 +102,12 @@ async fn fetch_combo(db: &sqlx::PgPool, combo_name: &str) -> Result<ComboConfig,
         return Err(GatewayError::Internal("Combo has no tiers".into()));
     }
 
+    let backup_tiers = if workspace.as_deref() == Some("devora") {
+        sqlx::query_scalar::<_, String>("SELECT tiers FROM workspace_backup WHERE workspace = 'devora'")
+            .fetch_optional(db).await.ok().flatten()
+            .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok()).unwrap_or_default()
+    } else { Vec::new() };
+
     Ok(ComboConfig {
         tiers,
         strategy,
@@ -107,6 +116,8 @@ async fn fetch_combo(db: &sqlx::PgPool, combo_name: &str) -> Result<ComboConfig,
         node,
         route: actual_name,
         workspace,
+        use_backup,
+        backup_tiers,
     })
 }
 
@@ -289,6 +300,28 @@ async fn compute_tier_order(
     order_tiers(&ctxs, &cfg.strategy, estimated_tokens)
 }
 
+/// Append the workspace-wide backup ladder after the primary strategy order.
+/// Duplicate model ids are omitted so a configured backup cannot be retried.
+fn append_backup_tiers(
+    primary: Vec<(usize, String)>,
+    backup: &[String],
+    enabled: bool,
+    next_index: usize,
+) -> Vec<(usize, String)> {
+    if !enabled {
+        return primary;
+    }
+    let mut seen: std::collections::HashSet<String> =
+        primary.iter().map(|(_, model)| model.clone()).collect();
+    let mut out = primary;
+    for (offset, model) in backup.iter().enumerate() {
+        if seen.insert(model.clone()) {
+            out.push((next_index + offset, model.clone()));
+        }
+    }
+    out
+}
+
 /// Pure tier-ordering logic (no DB, no provider manager) so it can be unit
 /// tested. `ctxs[i]` is the context window of `tiers[i]`; 0 means unknown.
 ///
@@ -393,6 +426,8 @@ pub(crate) async fn handle_combo_request(
             0
         };
         let tier_order = compute_tier_order(&pm, &cfg, estimated).await;
+        let primary = tier_order.into_iter().map(|idx| (idx, cfg.tiers[idx].clone())).collect();
+        let tier_order = append_backup_tiers(primary, &cfg.backup_tiers, cfg.use_backup, cfg.tiers.len());
 
         tracing::info!(
             "COMBO: name={} strategy={} tiers={:?} estimated_tokens={} order={:?}",
@@ -404,8 +439,7 @@ pub(crate) async fn handle_combo_request(
         );
 
         let mut resolved = Vec::new();
-        for idx in tier_order {
-            let tier_model = &cfg.tiers[idx];
+        for (idx, tier_model) in tier_order {
             let (raw_prefix, model_name) = match tier_model.split_once('/') {
                 Some((p, m)) => (p, m),
                 None => continue,
@@ -544,6 +578,8 @@ pub(crate) async fn handle_combo_request_stream(
             0
         };
         let tier_order = compute_tier_order(&pm, &cfg, estimated).await;
+        let primary = tier_order.into_iter().map(|idx| (idx, cfg.tiers[idx].clone())).collect();
+        let tier_order = append_backup_tiers(primary, &cfg.backup_tiers, cfg.use_backup, cfg.tiers.len());
 
         tracing::info!(
             "COMBO STREAM: name={} strategy={} tiers={:?} estimated_tokens={} order={:?}",
@@ -555,8 +591,7 @@ pub(crate) async fn handle_combo_request_stream(
         );
 
         let mut resolved = Vec::new();
-        for idx in tier_order {
-            let tier_model = &cfg.tiers[idx];
+        for (idx, tier_model) in tier_order {
             let (raw_prefix, model_name) = match tier_model.split_once('/') {
                 Some((p, m)) => (p, m),
                 None => continue,
@@ -668,10 +703,37 @@ pub(crate) async fn handle_combo_request_stream(
 
 #[cfg(test)]
 mod tests {
-    use super::{estimate_input_tokens, order_tiers, with_safety_margin};
+    use super::{append_backup_tiers, estimate_input_tokens, order_tiers, with_safety_margin};
     use crate::types::chat::{
         ChatCompletionRequest, Message, ToolCall, ToolCallFunction, ToolDefinition, ToolFunction,
     };
+
+    #[test]
+    fn backup_tiers_follow_primary_in_order_only_when_enabled() {
+        let primary = vec![(0, "p/a".to_string()), (2, "p/c".to_string())];
+        let backup = vec!["q/x".to_string(), "q/y".to_string()];
+
+        assert_eq!(
+            append_backup_tiers(primary.clone(), &backup, true, 4),
+            vec![
+                (0, "p/a".to_string()),
+                (2, "p/c".to_string()),
+                (4, "q/x".to_string()),
+                (5, "q/y".to_string()),
+            ]
+        );
+        assert_eq!(append_backup_tiers(primary.clone(), &backup, false, 4), primary);
+    }
+
+    #[test]
+    fn backup_tiers_do_not_repeat_models_already_in_primary() {
+        let primary = vec![(0, "p/a".to_string())];
+        let backup = vec!["p/a".to_string(), "q/x".to_string()];
+        assert_eq!(
+            append_backup_tiers(primary, &backup, true, 1),
+            vec![(0, "p/a".to_string()), (2, "q/x".to_string())]
+        );
+    }
 
     // bjt-test shape: four 1M tiers + one 198K tier.
     const CTXS: &[u32] = &[1048576, 1048576, 1048576, 1048576, 198000];
