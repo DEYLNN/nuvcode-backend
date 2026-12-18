@@ -388,6 +388,66 @@ impl KeyManager {
         self.lock_key_for_model(key_id, None, status, reason);
     }
 
+    /// Apply a fixed temporary cooldown without incrementing the failure counter
+    /// or allowing this transient status to auto-deactivate the key.
+    pub fn cooldown_key(&self, key_id: &str, status: u16, reason: String, duration: Duration) {
+        let now = Instant::now();
+        let expiry = now.checked_add(duration).unwrap_or(now + Duration::from_secs(900));
+        let cooldown_secs = duration.as_secs();
+        let readable = if let Ok(v) = serde_json::from_str::<serde_json::Value>(&reason) {
+            v["error"]["message"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| v["error"].as_str().map(str::to_string))
+                .or_else(|| v["message"].as_str().map(str::to_string))
+                .unwrap_or_else(|| reason.split('{').next().unwrap_or(&reason).trim().to_string())
+        } else {
+            reason.split('{').next().unwrap_or(&reason).trim().to_string()
+        };
+
+        {
+            let mut states = self.states.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(ks) = states.iter_mut().find(|s| s.key.id == key_id) {
+                ks.locked_at = Some(now);
+                ks.locked_until = Some(expiry);
+                ks.lock_reason = format!(
+                    "HTTP {} — {} (temporary cooldown {}s)",
+                    status, readable, cooldown_secs
+                );
+                // Deliberately preserve is_active, consecutive_error_count and backoff_level.
+            }
+        }
+
+        tracing::warn!(
+            "Key '{}' temporarily cooled down for {} on '{}' for {}s",
+            key_id, status, "<account>", cooldown_secs
+        );
+
+        if let Some(pool) = &self.db_pool {
+            let pool = pool.clone();
+            let kid = key_id.to_string();
+            let status = status as i64;
+            let message = readable;
+            let lock_until = (chrono::Utc::now()
+                + chrono::Duration::seconds(cooldown_secs as i64))
+                .to_rfc3339();
+            let now_iso = chrono::Utc::now().to_rfc3339();
+            tokio::spawn(async move {
+                let _ = sqlx::query(
+                    "UPDATE api_keys SET locked_until = $1, last_error_status = $2, \
+                     last_error_message = $3, last_error_at = $4 WHERE id = $5"
+                )
+                .bind(&lock_until)
+                .bind(status)
+                .bind(&message)
+                .bind(&now_iso)
+                .bind(&kid)
+                .execute(&pool)
+                .await;
+            });
+        }
+    }
+
     /// Lock a key for a specific model after error.
     /// `model=None` means account-level lock (all models).
     /// `model=Some(...)` means only that model is locked on this key.
@@ -592,6 +652,26 @@ mod rpm_tests {
             created_at: String::new(),
             updated_at: String::new(),
         }
+    }
+
+    #[test]
+    fn temporary_429_cooldown_does_not_increment_errors_or_deactivate() {
+        let km = KeyManager::new(vec![mk_key(0)], "frp");
+        km.cooldown_key("k0", 429, "rate limited".into(), Duration::from_secs(900));
+
+        let states = km.states.lock().unwrap();
+        let state = states.iter().find(|state| state.key.id == "k0").unwrap();
+        assert!(state.key.is_active, "429 cooldown must not deactivate the key");
+        assert_eq!(
+            state.consecutive_error_count, 0,
+            "429 cooldown must not count toward deactivation"
+        );
+        assert_eq!(
+            state.backoff_level, 0,
+            "429 cooldown is fixed, not exponential"
+        );
+        let remaining = state.locked_until.unwrap().duration_since(Instant::now()).as_secs();
+        assert!((899..=900).contains(&remaining), "expected ~900s cooldown, got {remaining}s");
     }
 
     // With rpm=1 and one key, the first pick succeeds and the second (same

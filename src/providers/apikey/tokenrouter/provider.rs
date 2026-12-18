@@ -17,16 +17,10 @@ use super::client::TrClient;
 use super::constants;
 use super::mapper::TrMapper;
 
-/// TokenRouter AI provider — locks keys on 401 only (dead/invalid credentials).
-/// 403 (Cloudflare/WAF challenge), 429 and 5xx do not lock — key stays
-/// available for retry.
+/// TokenRouter AI provider — locks keys on 401 (invalid credentials) and 403.
+/// KeyManager applies its auth cooldown to both statuses; 429 uses rate-limit backoff.
 fn should_lock_error(status: u16) -> bool {
-    // Lock only on 401 (credential actually dead).
-    // 403 on TokenRouter is a Cloudflare/WAF challenge — transient, the key
-    // itself is fine, so locking or auto-deactivating on it retires healthy keys
-    // during a challenge storm. Zhen wants 403 excluded from the lock policy
-    // (2026-12-01), same rule as Packet.
-    status == 401
+    matches!(status, 401 | 403)
 }
 
 pub struct TrProvider {
@@ -242,12 +236,9 @@ impl Provider for TrProvider {
 mod tests {
     use super::should_lock_error;
 
-    /// Zhen's policy (2026-12-01): a 403 here is a Cloudflare/WAF challenge —
-    /// the key is healthy, so it must never lock, cool down or deactivate.
-    /// Only 401 (credential actually dead) retires a key.
     #[test]
-    fn cf_challenge_403_does_not_lock() {
-        assert!(!should_lock_error(403), "403 is a transient CF challenge");
+    fn forbidden_403_locks_and_cools_down() {
+        assert!(should_lock_error(403), "403 should lock and cool down the key");
     }
 
     #[test]

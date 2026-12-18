@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use std::sync::Arc;
+use std::time::Duration;
 
 use sqlx::PgPool;
 
@@ -17,9 +18,10 @@ use super::client::FrpClient;
 use super::constants;
 use super::mapper::FrpMapper;
 
-/// Only 401 retires a key (credential actually dead). 403, 429 and 5xx on a relay
-/// like this are transient — locking them would retire healthy keys during a
-/// WAF challenge or a rate-limit window.
+const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+
+/// 429 uses a fixed 15-minute cooldown. It never deactivates the key or
+/// increments the consecutive-error counter; 401 still locks as invalid credentials.
 fn should_lock_error(status: u16) -> bool {
     status == 401
 }
@@ -120,7 +122,9 @@ impl Provider for FrpProvider {
                 Err(e) => {
                     let st = e.http_status().unwrap_or(502);
                     let msg = e.to_string();
-                    if should_lock_error(st) {
+                    if st == 429 {
+                        self.keys.cooldown_key(&key_id, st, msg.clone(), RATE_LIMIT_COOLDOWN);
+                    } else if should_lock_error(st) {
                         self.keys.lock_key(&key_id, st, msg.clone());
                     }
                     excluded.push(key_id.clone());
@@ -193,7 +197,9 @@ impl Provider for FrpProvider {
                 Err(e) => {
                     let st = e.http_status().unwrap_or(502);
                     let msg = e.to_string();
-                    if should_lock_error(st) {
+                    if st == 429 {
+                        self.keys.cooldown_key(&key_id, st, msg.clone(), RATE_LIMIT_COOLDOWN);
+                    } else if should_lock_error(st) {
                         self.keys.lock_key(&key_id, st, msg.clone());
                     }
                     excluded.push(key_id.clone());
@@ -243,8 +249,13 @@ mod tests {
     }
 
     #[test]
+    fn rate_limit_429_uses_temporary_cooldown_not_deactivation() {
+        assert!(!should_lock_error(429), "429 is handled by a fixed temporary cooldown");
+    }
+
+    #[test]
     fn transient_and_server_errors_never_lock() {
-        for status in [400u16, 402, 403, 408, 429, 500, 502, 503, 504] {
+        for status in [400u16, 402, 403, 408, 500, 502, 503, 504] {
             assert!(!should_lock_error(status), "{status} must stay retryable");
         }
     }
