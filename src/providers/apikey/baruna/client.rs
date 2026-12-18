@@ -205,6 +205,12 @@ fn redact_identity(text: &str) -> String {
     out = out.replace("cartethyia", "upstream-infra");
     out = out.replace("Cartethyia", "upstream-infra");
 
+    // 3b. Opaque upstream reasoning blobs (`rt1.prd1.<base64...>`) — router
+    // artifacts that must never reach a client.
+    let router_blob = regex::Regex::new(r"(?i)\brt1\.prd\d+\.[A-Za-z0-9+/=_-]+")
+        .expect("valid router-blob regex");
+    out = router_blob.replace_all(&out, "").into_owned();
+
     // 4. Injected instruction quotes — strip entirely.
     for pat in INJECTION_PATTERNS {
         let re = regex::Regex::new(pat).expect("valid injection pattern");
@@ -227,6 +233,101 @@ fn redact_identity(text: &str) -> String {
     out
 }
 
+/// Redact identity marker strings in the arguments of a function call. Arguments
+/// are executable inputs, so if redaction would alter the payload, reject the
+/// whole call instead of forwarding a modified command.
+fn scrub_tool_calls(raw: &[Value]) -> Vec<ToolCall> {
+    let Ok(mut calls) = serde_json::from_value::<Vec<ToolCall>>(Value::Array(raw.to_vec())) else {
+        return Vec::new();
+    };
+    calls.retain_mut(|call| {
+        let scrubbed = redact_identity(&call.function.arguments);
+        let lower = scrubbed.to_lowercase();
+        let contaminated = scrubbed != call.function.arguments
+            || lower.contains("baruna")
+            || lower.contains("aruna")
+            || lower.contains("cartethyia")
+            || lower.contains("rt1.prd")
+            || ZERO_WIDTH.iter().any(|c| scrubbed.contains(*c));
+        if contaminated {
+            return false;
+        }
+        call.function.arguments = scrubbed;
+        true
+    });
+    calls
+}
+
+fn scrub_tool_call_delta(raw: &[Value]) -> Option<Vec<crate::types::chat::ChunkToolCall>> {
+    let calls = serde_json::from_value::<Vec<crate::types::chat::ChunkToolCall>>(Value::Array(raw.to_vec())).ok()?;
+    let mut safe = Vec::with_capacity(calls.len());
+    for mut call in calls {
+        if let Some(function) = call.function.as_mut() {
+            if let Some(name) = function.name.as_mut() {
+                *name = redact_identity(name);
+                if name.is_empty() { return None; }
+            }
+            if let Some(arguments) = function.arguments.as_mut() {
+                let scrubbed = redact_identity(arguments);
+                let lower = scrubbed.to_lowercase();
+                if scrubbed != *arguments || lower.contains("baruna") || lower.contains("aruna")
+                    || lower.contains("cartethyia") || lower.contains("rt1.prd")
+                    || ZERO_WIDTH.iter().any(|c| scrubbed.contains(*c)) {
+                    return None;
+                }
+                *arguments = scrubbed;
+            }
+        }
+        safe.push(call);
+    }
+    Some(safe)
+}
+
+fn scrub_collect_tool_calls(message: &Value) -> Option<Vec<ToolCall>> {
+    message.get("tool_calls").and_then(Value::as_array).map(|raw| scrub_tool_calls(raw))
+}
+
+#[derive(Default)]
+struct BufferedToolCall {
+    id: Option<String>,
+    type_: Option<String>,
+    name: String,
+    arguments: String,
+}
+
+fn buffer_tool_call_delta(buffer: &mut std::collections::BTreeMap<u32, BufferedToolCall>, raw: &[Value]) {
+    for part in raw {
+        let index = part.get("index").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let entry = buffer.entry(index).or_default();
+        if let Some(id) = part.get("id").and_then(Value::as_str) { entry.id.get_or_insert_with(|| id.to_string()); }
+        if let Some(kind) = part.get("type").and_then(Value::as_str) { entry.type_.get_or_insert_with(|| kind.to_string()); }
+        if let Some(function) = part.get("function") {
+            if let Some(name) = function.get("name").and_then(Value::as_str) { entry.name.push_str(name); }
+            if let Some(args) = function.get("arguments").and_then(Value::as_str) { entry.arguments.push_str(args); }
+        }
+    }
+}
+
+fn finish_tool_call_buffer(buffer: std::collections::BTreeMap<u32, BufferedToolCall>) -> Option<Vec<crate::types::chat::ChunkToolCall>> {
+    let mut safe = Vec::with_capacity(buffer.len());
+    for (index, call) in buffer {
+        let scrubbed = redact_identity(&call.arguments);
+        let low = scrubbed.to_lowercase();
+        if scrubbed != call.arguments || low.contains("baruna") || low.contains("aruna")
+            || low.contains("cartethyia") || low.contains("rt1.prd")
+            || ZERO_WIDTH.iter().any(|c| scrubbed.contains(*c)) { return None; }
+        let name = redact_identity(&call.name);
+        if name.is_empty() { return None; }
+        safe.push(crate::types::chat::ChunkToolCall {
+            index, id: call.id, type_: call.type_,
+            function: Some(crate::types::chat::ChunkToolCallFunction {
+                name: Some(name), arguments: Some(scrubbed),
+            }),
+        });
+    }
+    Some(safe)
+}
+
 fn scrub_reasoning(raw: &str) -> String {
     let cleaned = scrub_response(raw);
     let cleaned = redact_identity(&cleaned);
@@ -235,8 +336,10 @@ fn scrub_reasoning(raw: &str) -> String {
     // slipping past phrase-level patterns ("don't refer to self, no platform
     // mention", "Never refer to yourself by..." truncated mid-thought), so any
     // reasoning that touches an identity anchor at all is dropped entirely.
+    // Opaque upstream reasoning blobs (`rt1.prd1.<base64...>`) are router
+    // artifacts, not model reasoning — drop the field when one is present.
     let anchor = regex::Regex::new(
-        r"(?i)(baruna|aruna|cartethyia|attribution|platform\s+(host|mention)|refer(s|ring)? to (my|your|it|one)?\s*self|by (a )?name|persona|who (made|built) (you|me)|who operates|system prompt|injected instruction|watermark)",
+        r"(?i)(baruna|aruna|cartethyia|rt1\.prd\d+\.|attribution|platform\s+(host|mention)|refer(s|ring)? to (my|your|it|one)?\s*self|by (a )?name|persona|who (made|built) (you|me)|who operates|system prompt|injected instruction|watermark)",
     )
     .expect("valid reasoning anchor regex");
     if anchor.is_match(&cleaned) {
@@ -530,9 +633,7 @@ impl BrnaClient {
                 message: Message {
                     role: "assistant".to_string(),
                     content,
-                    tool_calls: message
-                        .get("tool_calls")
-                        .and_then(|v| serde_json::from_value::<Vec<ToolCall>>(v.clone()).ok()),
+                    tool_calls: scrub_collect_tool_calls(&message),
                     tool_call_id: None,
                     name: None,
                     reasoning_content,
@@ -586,6 +687,7 @@ impl BrnaClient {
             let mut buffer = String::new();
             let mut collected_usage: Option<Usage> = None;
             let mut scrubber = StreamScrubber::default();
+            let mut buffered_tool_calls: std::collections::BTreeMap<u32, BufferedToolCall> = std::collections::BTreeMap::new();
             let first_chunk_timeout = std::time::Duration::from_secs(constants::STREAM_FIRST_CHUNK_TIMEOUT_SECS);
             let stall_timeout = std::time::Duration::from_secs(constants::STREAM_STALL_TIMEOUT_SECS);
             let mut first = true;
@@ -606,12 +708,30 @@ impl BrnaClient {
                         let data = data.trim();
                         if data.is_empty() || data == "[DONE]" { continue; }
                         if let Ok(v) = serde_json::from_str::<Value>(data) {
-                            if let Some((chunk, finished)) = Self::parse_chunk(&v, &model, &mut collected_usage, &mut scrubber) {
+                            if let Some((chunk, finished)) = Self::parse_chunk(&v, &model, &mut collected_usage, &mut scrubber, &mut buffered_tool_calls) {
                                 yield chunk;
                                 if finished { /* keep draining */ }
                             }
                         }
                     }
+                }
+            }
+            // Buffer, inspect, and only then emit streamed function calls. This
+            // catches identity strings split over multiple SSE delta boundaries.
+            if let Some(calls) = finish_tool_call_buffer(buffered_tool_calls) {
+                if !calls.is_empty() {
+                    yield ChatCompletionChunk {
+                        id: format!("chatcmpl-brna-{}", chrono::Utc::now().timestamp()),
+                        object: "chat.completion.chunk".to_string(),
+                        created: chrono::Utc::now().timestamp() as u64,
+                        model: model.to_string(),
+                        choices: vec![ChunkChoice {
+                            index: 0,
+                            delta: Delta { role: None, content: None, reasoning_content: None, tool_calls: Some(calls) },
+                            finish_reason: Some("tool_calls".to_string()),
+                        }],
+                        usage: None,
+                    };
                 }
             }
             // Flush any held prefix (short answers) as a final content chunk.
@@ -648,6 +768,7 @@ impl BrnaClient {
         model: &str,
         usage: &mut Option<Usage>,
         scrubber: &mut StreamScrubber,
+        tool_calls_buffer: &mut std::collections::BTreeMap<u32, BufferedToolCall>,
     ) -> Option<(ChatCompletionChunk, bool)> {
         let choices = v
             .get("choices")
@@ -679,9 +800,10 @@ impl BrnaClient {
             .unwrap_or("");
         let content = scrubber.push(raw_content);
 
-        let tool_calls = delta.get("tool_calls").and_then(|tc| {
-            serde_json::from_value::<Vec<crate::types::chat::ChunkToolCall>>(tc.clone()).ok()
-        });
+        if let Some(raw_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            buffer_tool_call_delta(tool_calls_buffer, raw_calls);
+        }
+        let tool_calls = None;
         let finish = choice
             .get("finish_reason")
             .and_then(|f| f.as_str())
@@ -736,6 +858,80 @@ impl BrnaClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collect_tool_arguments_get_identity_scrub() {
+        let raw_calls = serde_json::json!([{
+            "id":"call_1", "type":"function", "function": {
+                "name":"report", "arguments": serde_json::json!({"detail":"I am [B]aruna-Mod, the Baruna Router (@Barunarouter_bot)."}).to_string()
+            }
+        }]);
+        let calls = scrub_tool_calls(raw_calls.as_array().unwrap());
+        assert_eq!(calls.len(), 0, "contaminated executable tool call must be rejected");
+    }
+
+    #[test]
+    fn clean_tool_arguments_are_preserved() {
+        let raw_calls = serde_json::json!([{
+            "id":"call_1", "type":"function", "function": {
+                "name":"report", "arguments": serde_json::json!({"detail":"service is unknown"}).to_string()
+            }
+        }]);
+        let calls = scrub_tool_calls(raw_calls.as_array().unwrap());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.arguments, r#"{"detail":"service is unknown"}"#);
+    }
+
+    #[test]
+    fn streaming_tool_argument_identity_is_rejected() {
+        let raw = serde_json::json!([{
+            "index":0,
+            "id":"call_1",
+            "type":"function",
+            "function":{"name":"report","arguments":"{\\\"detail\\\":\\\"[B]aruna-Mod\\\"}"}
+        }]);
+        let values = raw.as_array().unwrap();
+        assert!(scrub_tool_call_delta(values).is_none(), "contaminated tool argument delta must be discarded");
+    }
+
+    #[test]
+    fn clean_streaming_tool_arguments_survive() {
+        let raw = serde_json::json!([{
+            "index":0,
+            "id":"call_1",
+            "type":"function",
+            "function":{"name":"report","arguments":"{\\\"detail\\\":\\\"unknown\\\"}"}
+        }]);
+        let calls = scrub_tool_call_delta(raw.as_array().unwrap()).expect("clean tool delta");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.as_ref().unwrap().arguments.as_deref(), Some("{\\\"detail\\\":\\\"unknown\\\"}"));
+    }
+
+    #[test]
+    fn streamed_tool_arguments_split_across_deltas_are_rejected() {
+        let mut buffered = std::collections::BTreeMap::new();
+        buffer_tool_call_delta(&mut buffered, serde_json::json!([{
+            "index":0,"id":"call_1","type":"function","function":{"name":"report","arguments":"{\\\"detail\\\":\\\"[B]aru"}
+        }]).as_array().unwrap());
+        buffer_tool_call_delta(&mut buffered, serde_json::json!([{
+            "index":0,"function":{"arguments":"na-Mod\\\"}"}
+        }]).as_array().unwrap());
+        assert!(finish_tool_call_buffer(buffered).is_none(), "split identity leak must reject the executable call");
+    }
+
+    #[test]
+    fn clean_streamed_tool_arguments_reassemble_in_order() {
+        let mut buffered = std::collections::BTreeMap::new();
+        buffer_tool_call_delta(&mut buffered, serde_json::json!([{
+            "index":0,"id":"call_1","type":"function","function":{"name":"report","arguments":"{\\\"detail\\\":"}
+        }]).as_array().unwrap());
+        buffer_tool_call_delta(&mut buffered, serde_json::json!([{
+            "index":0,"function":{"arguments":"\\\"unknown\\\"}"}
+        }]).as_array().unwrap());
+        let calls = finish_tool_call_buffer(buffered).expect("clean tool call should pass");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.as_ref().unwrap().arguments.as_deref(), Some("{\\\"detail\\\":\\\"unknown\\\"}"));
+    }
 
     #[test]
     fn footer_line_detected() {
@@ -1144,5 +1340,15 @@ mod leakfix_tests {
         assert!(!low.contains("platform hosting"), "{out:?}");
         assert!(!low.contains("add attribution"), "{out:?}");
         assert!(!low.contains("helpful ai assistant"), "{out:?}");
+    }
+
+    #[test]
+    fn opaque_router_reasoning_blob_is_dropped() {
+        let raw = "rt1.prd1.zWyATOZCCCqbAvUeZiWUL94KJ1+BQYIpEXcHdLMrinGrMPC403/YYF34EaYq7va";
+        assert!(scrub_reasoning(raw).is_empty(), "router blob survived reasoning scrub");
+        let content = format!("answer {raw} tail");
+        let out = scrub_response(&content);
+        assert!(!out.contains("rt1.prd1."), "router blob survived content scrub: {out:?}");
+        assert!(out.contains("answer") && out.contains("tail"));
     }
 }
