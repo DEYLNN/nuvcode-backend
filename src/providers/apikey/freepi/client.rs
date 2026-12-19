@@ -27,10 +27,15 @@ fn requested_model(body: &Value) -> String {
 
 pub struct FrpClient {
     http: Client,
+    base_url: String,
 }
 
 impl FrpClient {
     pub fn new() -> Self {
+        Self::with_base_url(constants::BASE_URL)
+    }
+
+    pub(super) fn with_base_url(base_url: impl Into<String>) -> Self {
         Self {
             http: Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(
@@ -38,6 +43,7 @@ impl FrpClient {
                 ))
                 .build()
                 .expect("Failed to build HTTP client"),
+            base_url: base_url.into().trim_end_matches('/').to_string(),
         }
     }
 
@@ -57,7 +63,7 @@ impl FrpClient {
         body: Value,
         cred: &FrpCredential,
     ) -> Result<ChatCompletionResponse, GatewayError> {
-        let url = format!("{}/v1/chat/completions", constants::BASE_URL);
+        let url = format!("{}/v1/chat/completions", self.base_url);
         let response = self
             .headers(self.http.post(&url), cred)
             .json(&body)
@@ -143,7 +149,7 @@ impl FrpClient {
         body: Value,
         cred: &FrpCredential,
     ) -> Result<BoxStream<'static, Result<ChatCompletionChunk, GatewayError>>, GatewayError> {
-        let url = format!("{}/v1/chat/completions", constants::BASE_URL);
+        let url = format!("{}/v1/chat/completions", self.base_url);
         let response = self
             .headers(self.http.post(&url), cred)
             .json(&body)

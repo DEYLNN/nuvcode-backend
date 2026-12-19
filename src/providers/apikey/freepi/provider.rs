@@ -26,6 +26,27 @@ fn should_lock_error(status: u16) -> bool {
     status == 401
 }
 
+fn should_retry_status(status: u16) -> bool {
+    status != 409
+}
+
+fn attach_key_id(error: GatewayError, key_id: &str) -> GatewayError {
+    match error {
+        GatewayError::ProviderHttpError {
+            status,
+            body,
+            provider,
+            ..
+        } => GatewayError::ProviderHttpError {
+            status,
+            body,
+            provider,
+            key_id: Some(key_id.to_string()),
+        },
+        other => other,
+    }
+}
+
 pub struct FrpProvider {
     metadata: ProviderMetadata,
     keys: KeyManager,
@@ -35,6 +56,18 @@ pub struct FrpProvider {
 
 impl FrpProvider {
     pub fn new_with_keys(keys: Vec<ApiKey>, db: Arc<PgPool>) -> Self {
+        Self::new_with_keys_and_client(keys, db, FrpClient::new())
+    }
+
+    fn new_with_keys_and_base_url(
+        keys: Vec<ApiKey>,
+        db: Arc<PgPool>,
+        base_url: impl Into<String>,
+    ) -> Self {
+        Self::new_with_keys_and_client(keys, db, FrpClient::with_base_url(base_url))
+    }
+
+    fn new_with_keys_and_client(keys: Vec<ApiKey>, db: Arc<PgPool>, client: FrpClient) -> Self {
         let metadata = ProviderMetadata {
             name: constants::PROVIDER_ID.to_string(),
             display_name: constants::PROVIDER_NAME.to_string(),
@@ -55,7 +88,7 @@ impl FrpProvider {
         Self {
             metadata,
             keys: KeyManager::new_with_pool(keys, constants::PROVIDER_ID, Some((*db).clone())),
-            client: FrpClient::new(),
+            client,
             mapper: FrpMapper,
         }
     }
@@ -121,6 +154,11 @@ impl Provider for FrpProvider {
                 }
                 Err(e) => {
                     let st = e.http_status().unwrap_or(502);
+                    if !should_retry_status(st) {
+                        // Conversation conflicts are request-scoped, not key-scoped:
+                        // return this 409 without trying another FreePi credential.
+                        return Err(attach_key_id(e, &key_id));
+                    }
                     let msg = e.to_string();
                     if st == 429 {
                         self.keys.cooldown_key(&key_id, st, msg.clone(), RATE_LIMIT_COOLDOWN);
@@ -196,6 +234,11 @@ impl Provider for FrpProvider {
                 }
                 Err(e) => {
                     let st = e.http_status().unwrap_or(502);
+                    if !should_retry_status(st) {
+                        // Conversation conflicts are request-scoped, not key-scoped:
+                        // return this 409 without trying another FreePi credential.
+                        return Err(attach_key_id(e, &key_id));
+                    }
                     let msg = e.to_string();
                     if st == 429 {
                         self.keys.cooldown_key(&key_id, st, msg.clone(), RATE_LIMIT_COOLDOWN);
@@ -241,7 +284,172 @@ impl Provider for FrpProvider {
 
 #[cfg(test)]
 mod tests {
-    use super::should_lock_error;
+    use super::{should_lock_error, should_retry_status, FrpProvider};
+    use crate::providers::traits::Provider;
+
+    #[test]
+    fn freepi_provider_409_is_not_retried_and_other_statuses_remain_retryable() {
+        assert!(!should_retry_status(409));
+        for status in [400u16, 401, 403, 408, 429, 500, 502, 503, 504] {
+            assert!(should_retry_status(status), "{status} retry/failover behavior preserved");
+        }
+    }
+
+    #[tokio::test]
+    async fn freepi_non_stream_409_returns_status_and_openai_error_without_retry() {
+        let (base_url, request_count, server) = spawn_conflict_server(409).await;
+        let provider = test_provider(&base_url);
+        let error = match provider.chat_completion(test_request(false)).await {
+            Ok(_) => panic!("409 must fail this request"),
+            Err(error) => error,
+        };
+        server.abort();
+
+        assert_eq!(request_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(error.http_status(), Some(409));
+        let response = axum::response::IntoResponse::into_response(error);
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["error"]["type"], "upstream_error");
+        assert_eq!(value["error"]["code"], "provider_http_409");
+    }
+
+    #[tokio::test]
+    async fn freepi_pre_stream_409_returns_status_and_openai_error_without_retry() {
+        let (base_url, request_count, server) = spawn_conflict_server(409).await;
+        let provider = test_provider(&base_url);
+        let error = match provider.chat_completion_stream(test_request(true)).await {
+            Ok(_) => panic!("pre-stream 409 must fail before returning an SSE stream"),
+            Err(error) => error,
+        };
+        server.abort();
+
+        assert_eq!(request_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(error.http_status(), Some(409));
+        let response = axum::response::IntoResponse::into_response(error);
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["error"]["type"], "upstream_error");
+        assert_eq!(value["error"]["code"], "provider_http_409");
+    }
+
+    #[tokio::test]
+    async fn freepi_retries_other_retryable_upstream_errors() {
+        let (base_url, request_count, server) = spawn_status_server(vec![500, 200]).await;
+        let provider = test_provider(&base_url);
+        let result = provider
+            .chat_completion(test_request(false))
+            .await
+            .expect("500 remains retryable across provider keys");
+        server.abort();
+
+        assert_eq!(request_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(result.used_key_id.as_deref(), Some("key-two"));
+    }
+
+    async fn spawn_conflict_server(
+        status: u16,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        spawn_status_server(vec![status]).await
+    }
+
+    async fn spawn_status_server(
+        statuses: Vec<u16>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::{routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let count_for_handler = count.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let count = count_for_handler.clone();
+                let statuses = statuses.clone();
+                async move {
+                    let attempt = count.fetch_add(1, Ordering::SeqCst);
+                    let status = statuses.get(attempt).copied().unwrap_or(500);
+                    if status == 200 {
+                        (
+                            axum::http::StatusCode::OK,
+                            Json(serde_json::json!({
+                                "id":"test-id",
+                                "choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]
+                            })),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::from_u16(status).unwrap(),
+                            Json(serde_json::json!({"error":{"message":"conversation conflict"}})),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{address}"), count, server)
+    }
+
+    fn test_provider(base_url: &str) -> FrpProvider {
+        let keys = vec![test_key("key-one"), test_key("key-two")];
+        FrpProvider::new_with_keys_and_base_url(
+            keys,
+            std::sync::Arc::new(sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://user:password@localhost/test").unwrap()),
+            base_url,
+        )
+    }
+
+    fn test_key(id: &str) -> crate::db::models::ApiKey {
+        crate::db::models::ApiKey {
+            id: id.to_string(),
+            provider_id: super::constants::PROVIDER_ID.to_string(),
+            key_value: format!("credential-{id}"),
+            label: None,
+            is_active: true,
+            last_used_at: None,
+            consecutive_use_count: 0,
+            consecutive_error_count: 0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    fn test_request(stream: bool) -> crate::types::chat::ChatCompletionRequest {
+        crate::types::chat::ChatCompletionRequest {
+            model: "frp/test-model".to_string(),
+            messages: vec![crate::types::chat::Message {
+                role: "user".to_string(),
+                content: Some("test".to_string()),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            }],
+            temperature: None,
+            max_tokens: None,
+            top_p: None,
+            stream: Some(stream),
+            stream_options: None,
+            tools: None,
+            reasoning_effort: None,
+            tool_choice: None,
+            mask: None,
+        }
+    }
 
     #[test]
     fn dead_credential_401_locks() {

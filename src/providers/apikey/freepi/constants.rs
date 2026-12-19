@@ -36,7 +36,7 @@ pub const MODELS: &[ModelDef] = &[
     },
     ModelDef {
         id: "glm-5.3-flash",
-        context_length: 524288,
+        context_length: 1_048_576,
     },
 ];
 
