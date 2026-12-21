@@ -1,10 +1,7 @@
 //! Per-key concurrency limiting, shared across providers.
 //!
-//! Some upstreams cap how many requests one key may have **in flight at the same
-//! time** (Megaseek: ~3, Baruna Dev: ~3 with `429 capacity_exhausted`). That is
-//! a different axis from the per-minute request budget in
-//! `KeyManager::with_rpm`: a burst of three simultaneous requests never trips a
-//! 45/min window, so the RPM guard alone cannot stop the 429s.
+//! `KeyManager::with_rpm` is a separate axis: a burst of simultaneous
+//! requests can exceed an upstream in-flight cap without consuming the per-minute budget.
 //!
 //! `ConcurrencyTracker` counts in-flight requests per key id and hands out a
 //! `ConcurrencyGuard` that decrements on drop, so the count self-heals even when

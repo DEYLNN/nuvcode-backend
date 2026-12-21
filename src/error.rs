@@ -203,7 +203,7 @@ impl IntoResponse for GatewayError {
             }
             Self::AllKeysBusy(p) => {
                 (format!("All keys for provider `{}` are at their concurrency limit.", p), code_prefix.to_string(),
-                 Some(format!("Retry shortly or raise NUV_BRNA_CONCURRENCY / add keys in /admin/providers/{}", p)))
+                 Some(format!("Retry shortly or raise the provider concurrency limit / add keys in /admin/providers/{}", p)))
             }
             Self::ProviderDisabled(p) => {
                 (format!("Provider `{}` is disabled. Enable it in /admin/settings", p), code_prefix.to_string(), None)
@@ -274,20 +274,10 @@ fn clean_upstream_error_body(body: &str, provider: &str) -> String {
     sanitize_provider_error(&format!("[{}] {}", provider, cleaned))
 }
 
-/// Redact internal provider-brand / upstream-infra tokens from any error string
-/// before it reaches a client (HTTP response or SSE error frame). These names
-/// leak the identity of the upstream infrastructure that the gateway fronts.
+/// Redact upstream request metadata from provider error strings. This shared safeguard
+/// is provider-agnostic; provider-brand filtering stays inside its adapter.
 pub fn sanitize_provider_error(message: &str) -> String {
     let mut out = message.to_string();
-    let brand = regex::Regex::new(
-        r"(?i)baruna(?:\s*router|dev)?|@baruna(?:router|dev)?|cartethyia",
-    )
-        .expect("valid provider-brand regex");
-    out = brand.replace_all(&out, "the upstream").into_owned();
-    // Strip upstream requestId / origin infra fields that slip through when the
-    // error body is re-wrapped (e.g. "[brna] Upstream HTTP 404: {json with
-    // origin/requestId}" parsed as plain text). Field-level redaction catches
-    // them even outside the JSON parse path.
     if let Ok(re) = regex::Regex::new(
         r#""(origin|requestId|request_id|details)"\s*:\s*(?:"[^"]*"|\{[^}]*\})\s*,?"#,
     ) {
@@ -363,23 +353,13 @@ mod tests {
     }
 
     #[test]
-    fn provider_error_sanitizer_redacts_brand_and_upstream_metadata() {
-        let raw = "[brna] Upstream HTTP 404: {\"error\":{\"origin\":\"cartethyia\",\"requestId\":\"secret-id\",\"message\":\"Baruna Router unavailable\"}}";
-        let clean = sanitize_provider_error(raw);
-        assert!(!clean.to_ascii_lowercase().contains("baruna"), "{clean}");
-        assert!(!clean.to_ascii_lowercase().contains("cartethyia"), "{clean}");
-        assert!(!clean.contains("secret-id"), "{clean}");
-    }
-
-    #[test]
     fn provider_http_body_sanitized_before_response() {
         let clean = clean_upstream_error_body(
-            r#"{"error":{"origin":"cartethyia","requestId":"abc","message":"Baruna Router temporarily unavailable"}}"#,
-            "brna",
+            r#"{"error":{"requestId":"abc","message":"Upstream temporarily unavailable"}}"#,
+            "example",
         );
-        assert!(!clean.to_ascii_lowercase().contains("baruna"), "{clean}");
-        assert!(!clean.to_ascii_lowercase().contains("cartethyia"), "{clean}");
         assert!(!clean.contains("abc"), "{clean}");
+        assert!(clean.contains("Upstream temporarily unavailable"), "{clean}");
     }
 
     #[tokio::test]

@@ -11,8 +11,6 @@ impl BrnaCredential {
         if trimmed.is_empty() {
             return Err("Empty credential".into());
         }
-        Ok(BrnaCredential {
-            api_key: trimmed.to_string(),
-        })
+        Ok(BrnaCredential { api_key: trimmed.to_string() })
     }
 }

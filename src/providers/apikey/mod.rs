@@ -30,6 +30,6 @@ pub mod bozrouter;
 pub mod nomask;
 pub mod megaseek;
 pub mod subquadratic;
-pub mod baruna;
 pub mod claudepeak;
 pub mod freepi;
+pub mod baruna_dev;

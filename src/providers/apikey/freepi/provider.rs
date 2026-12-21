@@ -448,6 +448,7 @@ mod tests {
             reasoning_effort: None,
             tool_choice: None,
             mask: None,
+            devora_debug_id: None,
         }
     }
 

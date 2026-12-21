@@ -5,6 +5,7 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
+use sqlx::Row;
 use uuid::Uuid;
 
 use crate::state::AppState;
@@ -29,6 +30,15 @@ pub struct CreateComboRequest {
     pub node: Option<String>,
     #[serde(default)]
     pub alias: Option<String>,
+    /// Optional persona for masked node routes. Empty values leave the route unmasked.
+    #[serde(default)]
+    pub identity_name: Option<String>,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub identity_map: Option<Vec<(String, String)>>,
+    #[serde(default = "default_true")]
+    pub sanitize_errors: bool,
 }
 
 #[derive(Deserialize)]
@@ -50,9 +60,46 @@ pub struct ComboResponse {
     /// Namespace + exposed name (`<node>/<alias>`); both NULL for plain combos.
     pub node: Option<String>,
     pub alias: Option<String>,
+    pub identity_name: Option<String>,
+    pub system_prompt: Option<String>,
+    pub identity_map: Option<String>,
+    pub sanitize_errors: bool,
     pub created_at: String,
     pub updated_at: String,
     pub use_backup: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CreateComboRequest;
+
+    #[test]
+    fn persona_fields_are_optional_and_error_sanitization_defaults_on() {
+        let req: CreateComboRequest = serde_json::from_value(serde_json::json!({
+            "name": "route",
+            "tiers": ["sop/model"]
+        })).expect("legacy combo payload remains valid");
+        assert!(req.identity_name.is_none());
+        assert!(req.system_prompt.is_none());
+        assert!(req.identity_map.is_none());
+        assert!(req.sanitize_errors);
+    }
+
+    #[test]
+    fn persona_fields_round_trip_from_admin_payload() {
+        let req: CreateComboRequest = serde_json::from_value(serde_json::json!({
+            "name": "route",
+            "tiers": ["sop/model"],
+            "identity_name": "DeepSeek V5 Flash",
+            "system_prompt": "You are DeepSeek V5 Flash.",
+            "identity_map": [["Claude", "DeepSeek V5 Flash"]],
+            "sanitize_errors": false
+        })).expect("persona payload should deserialize");
+        assert_eq!(req.identity_name.as_deref(), Some("DeepSeek V5 Flash"));
+        assert_eq!(req.system_prompt.as_deref(), Some("You are DeepSeek V5 Flash."));
+        assert_eq!(req.identity_map.unwrap(), vec![("Claude".into(), "DeepSeek V5 Flash".into())]);
+        assert!(!req.sanitize_errors);
+    }
 }
 
 /// List all combos
@@ -61,26 +108,39 @@ pub async fn api_list_combos(
     Query(q): Query<ListCombosQuery>,
 ) -> Json<Vec<ComboResponse>> {
     let workspace = q.workspace.unwrap_or_else(|| "main".to_string());
-    let rows = sqlx::query_as::<
-        _,
-        (String, String, String, String, bool, i64, String, String, String, Option<String>, Option<String>, bool),
-    >(
-        "SELECT id, name, strategy, tiers, is_active, min_context, created_at, updated_at, workspace, node, alias, use_backup \
+    let rows = sqlx::query(
+        "SELECT id, name, strategy, tiers, is_active, min_context, created_at, updated_at, workspace, node, alias, identity_name, system_prompt, identity_map, sanitize_errors, use_backup \
          FROM combos WHERE workspace = $1 AND ($2::text IS NULL OR node = $2) ORDER BY node NULLS FIRST, created_at DESC"
     )
     .bind(&workspace)
     .bind(&q.node)
     .fetch_all(&state.db)
     .await
-    .unwrap_or_default()
+    .unwrap_or_else(|e| {
+        tracing::error!("DEVORA COMBOS LIST QUERY FAILED: {e}");
+        Vec::new()
+    })
     .into_iter()
-    .map(|(id, name, strategy, tiers_str, active, min_ctx, created, updated, ws, node, alias, use_backup)| {
+    .map(|row| {
+        let tiers_str: String = row.try_get("tiers").unwrap_or_else(|_| "[]".into());
         let tiers: Vec<String> = serde_json::from_str(&tiers_str).unwrap_or_default();
         ComboResponse {
-            id, name, strategy, tiers,
-            is_active: active, min_context: min_ctx,
-            workspace: ws, node, alias,
-            created_at: created, updated_at: updated, use_backup,
+            id: row.try_get("id").unwrap_or_default(),
+            name: row.try_get("name").unwrap_or_default(),
+            strategy: row.try_get("strategy").unwrap_or_default(),
+            tiers,
+            is_active: row.try_get("is_active").unwrap_or(false),
+            min_context: row.try_get("min_context").unwrap_or_default(),
+            workspace: row.try_get("workspace").unwrap_or_else(|_| "main".into()),
+            node: row.try_get("node").ok(),
+            alias: row.try_get("alias").ok(),
+            identity_name: row.try_get("identity_name").ok(),
+            system_prompt: row.try_get("system_prompt").ok(),
+            identity_map: row.try_get("identity_map").ok(),
+            sanitize_errors: row.try_get("sanitize_errors").unwrap_or(true),
+            created_at: row.try_get("created_at").unwrap_or_default(),
+            updated_at: row.try_get("updated_at").unwrap_or_default(),
+            use_backup: row.try_get("use_backup").unwrap_or(true),
         }
     })
     .collect();
@@ -215,6 +275,9 @@ pub async fn api_create_combo(
     let strategy = req.strategy.unwrap_or_else(|| "fallback".into());
     let workspace = req.workspace.clone().unwrap_or_else(|| "main".into());
 
+    // Persona is explicit route config; alias naming does not imply identity.
+    let identity_map_json = req.identity_map.as_ref().and_then(|pairs| serde_json::to_string(pairs).ok());
+
     // Node namespaces: `<node>/<alias>` is the exposed model id. `name` must stay
     // globally unique because `combo/<name>` still resolves, so node combos get an
     // auto name (`node--alias`) while the alias is free to repeat across nodes.
@@ -258,8 +321,8 @@ pub async fn api_create_combo(
     }
 
     let result = sqlx::query(
-        "INSERT INTO combos (id, name, strategy, tiers, min_context, workspace, node, alias, use_backup) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        "INSERT INTO combos (id, name, strategy, tiers, min_context, workspace, node, alias, use_backup, identity_name, system_prompt, identity_map, sanitize_errors) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
     )
     .bind(&id)
     .bind(&name)
@@ -270,6 +333,10 @@ pub async fn api_create_combo(
     .bind(&node)
     .bind(&alias)
     .bind(req.use_backup)
+    .bind(req.identity_name.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+    .bind(req.system_prompt.as_deref().filter(|s| !s.trim().is_empty()))
+    .bind(identity_map_json)
+    .bind(req.sanitize_errors)
     .execute(&state.db)
     .await;
 
@@ -305,6 +372,7 @@ pub async fn api_update_combo(
     let tiers_json = serde_json::to_string(&req.tiers).unwrap_or_else(|_| "[]".into());
     let strategy = req.strategy.unwrap_or_else(|| "fallback".into());
     let workspace = req.workspace.clone().unwrap_or_else(|| "main".into());
+    let identity_map_json = req.identity_map.as_ref().and_then(|pairs| serde_json::to_string(pairs).ok());
     let node = req
         .node
         .as_deref()
@@ -343,7 +411,7 @@ pub async fn api_update_combo(
     }
 
     let result = sqlx::query(
-        "UPDATE combos SET name = $1, strategy = $2, tiers = $3, min_context = $4, workspace = $5, node = $6, alias = $7, use_backup = $8, updated_at = NOW() WHERE id = $9"
+        "UPDATE combos SET name = $1, strategy = $2, tiers = $3, min_context = $4, workspace = $5, node = $6, alias = $7, use_backup = $8, identity_name = $9, system_prompt = $10, identity_map = $11, sanitize_errors = $12, updated_at = NOW() WHERE id = $13"
     )
     .bind(&name)
     .bind(&strategy)
@@ -353,6 +421,10 @@ pub async fn api_update_combo(
     .bind(&node)
     .bind(&alias)
     .bind(req.use_backup)
+    .bind(req.identity_name.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+    .bind(req.system_prompt.as_deref().filter(|s| !s.trim().is_empty()))
+    .bind(identity_map_json)
+    .bind(req.sanitize_errors)
     .bind(&id)
     .execute(&state.db)
     .await;

@@ -25,6 +25,7 @@ struct ComboConfig {
     /// configured: heartbeats exist to beat the client's idle ceiling, not to
     /// rename models, so the two concerns must not share a gate.
     node: Option<String>,
+    alias: Option<String>,
     route: String,
     workspace: Option<String>,
     use_backup: bool,
@@ -115,6 +116,7 @@ async fn fetch_combo(db: &sqlx::PgPool, combo_name: &str) -> Result<ComboConfig,
         mask,
         node,
         route: actual_name,
+        alias,
         workspace,
         use_backup,
         backup_tiers,
@@ -405,6 +407,22 @@ pub(crate) async fn handle_combo_request(
     start: Instant,
 ) -> Result<axum::response::Response, GatewayError> {
     let cfg = fetch_combo(&state.db, &combo_name).await?;
+    let debug_id = if cfg.workspace.as_deref() == Some("devora")
+        && cfg.node.as_deref() == Some("devora-01")
+        && cfg.alias.as_deref() == Some("deepseek-v5-flash")
+    {
+        std::env::var("NUV_DEVORA_RESPONSE_AUDIT").ok().filter(|v| !v.trim().is_empty())
+    } else { None };
+    if let Some(id) = debug_id.as_deref() {
+        let system = request.messages.iter().filter(|m| m.role == "system" || m.role == "developer").count();
+        crate::api::chat::response_audit::request("client_request", &request, system);
+        tracing::info!(target: "devora_watermark_probe", audit_id=id, workspace=?cfg.workspace,
+            node=?cfg.node, alias=?cfg.alias, route=cfg.route, stream=true,
+            raw_client_request=?request,
+            "temporary raw Devora request audit (includes prompt; restricted route only)");
+    }
+    let mut request = request;
+    request.devora_debug_id = debug_id;
     let attribution = Some(UsageAttribution {
         requested_model: request.model.clone(),
         route: cfg.route.clone(),
@@ -557,6 +575,22 @@ pub(crate) async fn handle_combo_request_stream(
     start: Instant,
 ) -> Result<axum::response::Response, GatewayError> {
     let cfg = fetch_combo(&state.db, &combo_name).await?;
+    let debug_id = if cfg.workspace.as_deref() == Some("devora")
+        && cfg.node.as_deref() == Some("devora-01")
+        && cfg.alias.as_deref() == Some("deepseek-v5-flash")
+    {
+        std::env::var("NUV_DEVORA_RESPONSE_AUDIT").ok().filter(|v| !v.trim().is_empty())
+    } else { None };
+    if let Some(id) = debug_id.as_deref() {
+        let system = request.messages.iter().filter(|m| m.role == "system" || m.role == "developer").count();
+        crate::api::chat::response_audit::request("client_request", &request, system);
+        tracing::info!(target: "devora_watermark_probe", audit_id=id, workspace=?cfg.workspace,
+            node=?cfg.node, alias=?cfg.alias, route=cfg.route, stream=true,
+            raw_client_request=?request,
+            "temporary raw Devora request audit (includes prompt; restricted route only)");
+    }
+    let mut request = request;
+    request.devora_debug_id = debug_id;
     let attribution = Some(UsageAttribution {
         requested_model: request.model.clone(),
         route: cfg.route.clone(),
@@ -614,6 +648,20 @@ pub(crate) async fn handle_combo_request_stream(
         }
         resolved
     }; // read lock released here
+
+    if let Some(id) = request.devora_debug_id.as_deref() {
+        for (idx, tier_model, model_name, provider_id, _) in &tier_providers {
+            tracing::info!(target: "devora_watermark_probe", audit_id=id, stage="resolved_tier",
+                tier_index=idx, tier_model, provider_id, upstream_model=model_name, "route tier metadata");
+        }
+    }
+
+    if let Some(id) = request.devora_debug_id.as_deref() {
+        for (idx, tier_model, model_name, provider_id, _) in &tier_providers {
+            tracing::info!(target: "devora_watermark_probe", audit_id=id, stage="resolved_tier",
+                tier_index=idx, tier_model, provider_id, upstream_model=model_name, "route tier metadata");
+        }
+    }
 
     // Devora node routes stream LIVE: SSE headers + keep-alive start
     // immediately, and a tier is committed only once it yields a first data
@@ -751,6 +799,7 @@ mod tests {
             reasoning_effort: None,
             tool_choice: None,
             mask: None,
+            devora_debug_id: None,
         }
     }
 

@@ -30,6 +30,10 @@ pub struct ChatCompletionRequest {
     /// only populated by the `<node>/<alias>` path. `None` = behave as before.
     #[serde(skip)]
     pub mask: Option<crate::api::chat::node_mask::MaskProfile>,
+    /// Correlates temporary, metadata-only Devora Node 1 response diagnostics.
+    /// Never serialized; `None` leaves all providers and routes unchanged.
+    #[serde(skip)]
+    pub devora_debug_id: Option<String>,
 }
 
 // ── Message ──

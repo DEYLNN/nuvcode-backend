@@ -90,6 +90,8 @@ impl ProviderRegistry {
         register_provider!(registry, "exl", crate::providers::apikey::experiential::provider::ExlProvider::new_with_keys, db);
         register_provider!(registry, "bjt", crate::providers::apikey::bajingan::provider::BjtProvider::new_with_keys, db);
         register_provider!(registry, "tr", crate::providers::apikey::tokenrouter::provider::TrProvider::new_with_keys, db);
+        // Baruna Dev — cloned from TokenRouter; only HTTP 401 locks keys.
+        register_provider!(registry, "brna", crate::providers::apikey::baruna_dev::provider::BrnaProvider::new_with_keys, db);
         // Runcomputer Cloud — cloned from tokenrouter. Locks on 401 only (403 = CF/WAF challenge).
         register_provider!(registry, "run", crate::providers::apikey::runcomputer::provider::RunProvider::new_with_keys, db);
         // BozRouter — cloned from TokenRouter. Locks on 401 only; 403/429/5xx stay retryable.
@@ -100,9 +102,6 @@ impl ProviderRegistry {
         register_provider!(registry, "ms", crate::providers::apikey::megaseek::provider::MSProvider::new_with_keys, db);
         // Subquadratic — Responses API only, locks on 401 only.
         register_provider!(registry, "subq", crate::providers::apikey::subquadratic::provider::SubqProvider::new_with_keys, db);
-        // Baruna Dev — cloned from threerouter; locks on 401 only.
-        register_provider!(registry, "brna", crate::providers::apikey::baruna::provider::BrnaProvider::new_with_keys, db);
-        // ClaudePeak — cloned from baruna; locks on 401 only.
         register_provider!(registry, "clp", crate::providers::apikey::claudepeak::provider::ClpProvider::new_with_keys, db);
         // freepi — locks on 401 only; 429 gets a fixed 15-minute cooldown, never auto-disables.
         register_provider!(registry, "frp", crate::providers::apikey::freepi::provider::FrpProvider::new_with_keys, db);

@@ -22,9 +22,8 @@ use super::constants;
 /// ClaudePeak provider — only locks keys on 401 (dead credential).
 /// All other statuses (400/402/403/404/429/5xx) leave the key available.
 ///
-/// Same two guards as Baruna Dev, because this upstream shows the same failure
-/// shape: a per-key cap on *simultaneous* requests, answered with
-/// `429 capacity_exhausted`, which a per-minute RPM window cannot see.
+/// ClaudePeak has a per-key in-flight cap; a minute window alone cannot prevent
+/// capacity exhaustion on simultaneous requests.
 /// 1. `ConcurrencyTracker` — at most `NUV_CLP_CONCURRENCY` in flight per key;
 ///    a saturated pool makes requests queue (bounded) instead of failing.
 /// 2. `capacity_exhausted` retry — backoff + retry the SAME key before failing

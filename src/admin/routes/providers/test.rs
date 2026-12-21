@@ -96,6 +96,7 @@ pub async fn api_test_model(
         tool_choice: None,
         top_p: None,
         mask: None,
+        devora_debug_id: None,
     };
 
     let start = std::time::Instant::now();

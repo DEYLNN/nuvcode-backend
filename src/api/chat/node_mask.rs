@@ -303,6 +303,25 @@ mod tests {
     }
 
     #[test]
+    fn blank_identity_route_does_not_mask_prompt() {
+        let profile = MaskProfile::from_row(Some("deepseek-v5-flash"), None, None, None, true);
+        assert!(profile.is_none(), "unset route persona must not invent a model identity");
+    }
+
+    #[test]
+    fn identity_config_can_explicitly_map_route_persona() {
+        let profile = MaskProfile::from_row(
+            Some("deepseek-v5-flash"),
+            Some("DeepSeek V5 Flash"),
+            Some("You are DeepSeek V5 Flash."),
+            Some(r#"[["old model","DeepSeek V5 Flash"]]"#),
+            true,
+        ).expect("explicit persona enables route mask");
+        assert_eq!(profile.identity_name, "DeepSeek V5 Flash");
+        assert_eq!(profile.scrub("old model is answering"), "DeepSeek V5 Flash is answering");
+    }
+
+    #[test]
     fn from_row_is_opt_in() {
         assert!(MaskProfile::from_row(Some("a"), None, None, None, true).is_none());
         assert!(MaskProfile::from_row(None, Some("n"), Some("p"), None, true).is_none());
