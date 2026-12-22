@@ -40,9 +40,10 @@ use crate::services::usage_tracking::{
 use crate::state::AppState;
 use crate::types::chat::{ChatCompletionChunk, ChatCompletionRequest};
 
-/// Holds the non-answer prelude until sanitized visible output is ready.
-/// The only cap is the existing per-tier time budget; chunk count/bytes do not
-/// independently reject a slow or metadata-heavy stream.
+/// Holds non-answer chunks only while the provider stream is still live. A
+/// normally completed stream is returned to the caller even when it had no
+/// usable content; downstream receives its finish metadata instead of a
+/// gateway-generated empty-output 502.
 
 struct PeekFailure {
     message: String,
@@ -72,6 +73,13 @@ async fn peek_stream_for_answer(
     mask: Option<&MaskProfile>,
     mask_id: Option<&str>,
 ) -> Result<(Vec<ChatCompletionChunk>, ChatCompletionChunk), PeekFailure> {
+    if !first.choices.iter().any(|choice| {
+        choice.delta.content.as_deref().is_some_and(|content| !content.trim().is_empty())
+            || choice.delta.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty())
+    }) && first.choices.iter().any(|choice| choice.finish_reason.is_some())
+    {
+        return Ok((Vec::new(), first));
+    }
     let deadline = Instant::now() + timeout;
     let mut prelude = Vec::new();
     let mut chunk = first;
@@ -86,12 +94,6 @@ async fn peek_stream_for_answer(
         }) {
             return Ok((prelude, chunk));
         }
-        if chunk.choices.iter().any(|choice| choice.finish_reason.is_some()) {
-            return Err(PeekFailure {
-                message: "stream completed without visible content/tool calls".into(),
-                status: 502,
-            });
-        }
         prelude.push(chunk);
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -99,7 +101,10 @@ async fn peek_stream_for_answer(
         }
         chunk = match tokio::time::timeout(remaining, stream.next()).await {
             Err(_) => return Err(PeekFailure { message: "no visible answer before peek timeout".into(), status: 504 }),
-            Ok(None) => return Err(PeekFailure { message: "stream ended without visible content/tool calls".into(), status: 502 }),
+            Ok(None) => {
+                let last = prelude.pop().expect("the current non-usable chunk was just buffered");
+                return Ok((prelude, last));
+            }
             Ok(Some(Err(error))) => return Err(PeekFailure { message: error.to_string(), status: error.http_status().unwrap_or(502) as i64 }),
             Ok(Some(Ok(chunk))) => chunk,
         };
@@ -671,22 +676,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reasoning_only_terminal_does_not_commit_tier() {
-        let mut reasoning = empty_terminal_chunk_no_finish();
-        reasoning.choices[0].delta.reasoning_content = Some("safe reasoning".into());
+    async fn empty_terminal_stream_is_forwarded_instead_of_rejected_by_live_guard() {
         let terminal = empty_terminal_chunk("stop");
-        let chunks = vec![Ok(terminal)];
         let mut stream: futures::stream::BoxStream<'static, Result<ChatCompletionChunk, GatewayError>> =
-            Box::pin(futures::stream::iter(chunks));
-        let error = peek_stream_for_answer(
+            Box::pin(futures::stream::empty());
+        let (prelude, final_chunk) = peek_stream_for_answer(
             &mut stream,
-            reasoning,
+            terminal.clone(),
             Duration::from_secs(1),
             None,
             None,
-        ).await.expect_err("reasoning-only is not a completed visible answer");
-        assert_eq!(error.status, 502);
-        assert!(error.message.contains("without visible content/tool calls"));
+        )
+        .await
+        .unwrap_or_else(|error| panic!("unexpected live-guard rejection: {}", error.message));
+        assert!(prelude.is_empty());
+        assert_eq!(final_chunk.choices[0].finish_reason.as_deref(), Some("stop"));
+        assert!(!chunk_has_usable_answer(&final_chunk, None, None));
+    }
+
+    #[tokio::test]
+    async fn empty_stream_eof_is_forwarded_instead_of_creating_live_guard_error() {
+        let first = empty_terminal_chunk_no_finish();
+        let mut stream: futures::stream::BoxStream<'static, Result<ChatCompletionChunk, GatewayError>> =
+            Box::pin(futures::stream::empty());
+        let (prelude, final_chunk) = peek_stream_for_answer(
+            &mut stream,
+            first.clone(),
+            Duration::from_secs(1),
+            None,
+            None,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("unexpected EOF rejection: {}", error.message));
+        assert!(prelude.is_empty());
+        assert_eq!(final_chunk.id, first.id);
+        assert_eq!(final_chunk.choices[0].finish_reason, first.choices[0].finish_reason);
+        assert!(!chunk_has_usable_answer(&final_chunk, None, None));
     }
 
     #[tokio::test]
