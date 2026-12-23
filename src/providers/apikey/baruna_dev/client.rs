@@ -55,7 +55,20 @@ fn exact_terminal_tag(content: &str) -> Option<(usize, &'static str)> {
     None
 }
 
+fn strip_exact_deepseek_cf_suffix(line: &str) -> &str {
+    for points in [DEEPSEEK_CF_A, DEEPSEEK_CF_B] {
+        let signature = codepoints(points);
+        if let Some(start) = line.len().checked_sub(signature.len()) {
+            if line.is_char_boundary(start) && &line[start..] == signature {
+                return &line[..start];
+            }
+        }
+    }
+    line
+}
+
 fn deepseek_footer_line(line: &str) -> Option<(usize, usize)> {
+    let line = strip_exact_deepseek_cf_suffix(line);
     if line.starts_with('>') || line.contains('`') || line.contains('"') || line.contains('{') || line.contains('}') {
         return None;
     }
@@ -76,7 +89,7 @@ fn deepseek_footer_line(line: &str) -> Option<(usize, usize)> {
     let (model, attribution) = [" • ", " · ", " — ", " | "]
         .iter().find_map(|sep| lower.split_once(sep))?;
     if model != DEEPSEEK_MODEL { return None; }
-    let valid = ["via", "running on", "routed via", "hosted by"].iter().any(|verb| {
+    let valid = ["via", "served via", "running on", "routed via", "hosted by"].iter().any(|verb| {
         attribution == format!("{verb} baruna router (@barunarouter_bot)")
     });
     if !valid { return None; }
@@ -1239,6 +1252,32 @@ mod tests {
         assert_eq!(sanitize_deepseek_content("deepseek-v4.1-flash-1214", content, DeepseekFilterMode::Disabled), content);
         assert_eq!(sanitize_deepseek_content("subq-savant-1.4", content, DeepseekFilterMode::Sanitize), content);
         assert_eq!(sanitize_deepseek_content("deepseek-v4.1-flash-1214", content, DeepseekFilterMode::Sanitize), "Answer.\n\n");
+    }
+
+    #[test]
+    fn deepseek_filter_recognizes_observed_served_via_footer_variants() {
+        let footer = "*deepseek-v4.1-flash-1214 | Served via Baruna Router (@Barunarouter_bot)*";
+        let input = format!("Answer.\n{footer}\nAfter.");
+        assert_eq!(
+            sanitize_deepseek_content(
+                "deepseek-v4.1-flash-1214",
+                &input,
+                DeepseekFilterMode::Sanitize,
+            ),
+            "Answer.\n\nAfter."
+        );
+
+        let cf = deepseek_tag_payload(DEEPSEEK_CF_A);
+        let tags = deepseek_tag_payload(DEEPSEEK_TAG_A);
+        let paired = format!("Answer.\n{footer}{cf}{tags}");
+        assert_eq!(
+            sanitize_deepseek_content(
+                "deepseek-v4.1-flash-1214",
+                &paired,
+                DeepseekFilterMode::Sanitize,
+            ),
+            "Answer.\n"
+        );
     }
 
     #[test]
