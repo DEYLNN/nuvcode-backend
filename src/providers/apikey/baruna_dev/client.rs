@@ -68,8 +68,23 @@ fn strip_exact_deepseek_cf_suffix(line: &str) -> &str {
 }
 
 fn deepseek_footer_line(line: &str) -> Option<(usize, usize)> {
+    deepseek_footer_line_with_quoted_context(line, false)
+}
+
+fn deepseek_footer_line_with_quoted_context(
+    line: &str,
+    exact_signature_context: bool,
+) -> Option<(usize, usize)> {
     let line = strip_exact_deepseek_cf_suffix(line);
-    if line.starts_with('>') || line.contains('`') || line.contains('"') || line.contains('{') || line.contains('}') {
+    // The provider's exact paired signature is required before accepting a
+    // quoted Markdown attribution; otherwise preserve user quotations.
+    let line = if exact_signature_context {
+        line.strip_prefix("> ").unwrap_or(line)
+    } else {
+        if line.starts_with('>') { return None; }
+        line
+    };
+    if line.contains('`') || line.contains('\"') || line.contains('{') || line.contains('}') {
         return None;
     }
     let end = line.trim_end_matches([' ', '\t', '\r']).len();
@@ -129,7 +144,7 @@ fn sanitize_deepseek_content(model: &str, content: &str, mode: DeepseekFilterMod
             let candidate = raw.trim_end_matches([' ', '\t', '\r']);
             if !in_fence && !fence && candidate.ends_with(&cf) {
                 let visible = &candidate[..candidate.len() - cf.len()];
-                if deepseek_footer_line(visible).is_some() {
+                if deepseek_footer_line_with_quoted_context(visible, true).is_some() {
                     paired_line_start = Some(offset);
                     break;
                 }
@@ -1244,6 +1259,32 @@ mod tests {
         0xE0064,0xE0063,0xE0063,0xE0061,0xE0063,0xE0064,0xE0064,0xE0063,0xE0063,0xE0063,0xE0062,
         0xE0063,0xE0061,0xE007A,0xE0061,
     ];
+
+    #[test]
+    fn deepseek_filter_strips_observed_quoted_powered_by_footer_with_paired_signature() {
+        let cf = deepseek_tag_payload(DEEPSEEK_CF_A);
+        let tags = deepseek_tag_payload(DEEPSEEK_TAG_A);
+        let footer = "> *deepseek-v4.1-flash-1214 | Powered by Baruna Router (@Barunarouter_bot)*";
+        let input = format!("Answer.\n{footer}{cf}{tags}");
+        assert_eq!(
+            sanitize_deepseek_content(
+                "deepseek-v4.1-flash-1214",
+                &input,
+                DeepseekFilterMode::Sanitize,
+            ),
+            "Answer.\n"
+        );
+
+        let quoted_without_signature = format!("Answer.\n{footer}\n");
+        assert_eq!(
+            sanitize_deepseek_content(
+                "deepseek-v4.1-flash-1214",
+                &quoted_without_signature,
+                DeepseekFilterMode::Sanitize,
+            ),
+            quoted_without_signature
+        );
+    }
 
     #[test]
     fn deepseek_filter_recognizes_powered_by_footer_without_unicode_suffix() {
