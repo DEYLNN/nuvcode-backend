@@ -89,7 +89,7 @@ fn deepseek_footer_line(line: &str) -> Option<(usize, usize)> {
     let (model, attribution) = [" • ", " · ", " — ", " | "]
         .iter().find_map(|sep| lower.split_once(sep))?;
     if model != DEEPSEEK_MODEL { return None; }
-    let valid = ["via", "served via", "running on", "routed via", "hosted by"].iter().any(|verb| {
+    let valid = ["via", "served via", "running on", "routed via", "hosted by", "powered by"].iter().any(|verb| {
         attribution == format!("{verb} baruna router (@barunarouter_bot)")
     });
     if !valid { return None; }
@@ -1244,6 +1244,20 @@ mod tests {
         0xE0064,0xE0063,0xE0063,0xE0061,0xE0063,0xE0064,0xE0064,0xE0063,0xE0063,0xE0063,0xE0062,
         0xE0063,0xE0061,0xE007A,0xE0061,
     ];
+
+    #[test]
+    fn deepseek_filter_recognizes_powered_by_footer_without_unicode_suffix() {
+        let footer = "_deepseek-v4.1-flash-1214 | Powered by Baruna Router (@Barunarouter_bot)_";
+        let input = format!("Answer.\n{footer}\nAfter.");
+        assert_eq!(
+            sanitize_deepseek_content(
+                "deepseek-v4.1-flash-1214",
+                &input,
+                DeepseekFilterMode::Sanitize,
+            ),
+            "Answer.\n\nAfter."
+        );
+    }
 
     #[test]
     fn deepseek_filter_is_disabled_by_default_and_scoped_by_requested_model() {
