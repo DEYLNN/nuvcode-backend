@@ -67,6 +67,28 @@ fn strip_exact_deepseek_cf_suffix(line: &str) -> &str {
     line
 }
 
+fn deepseek_attribution_body_matches(attribution: &str) -> bool {
+    let bare = attribution.trim().trim_matches(|ch: char| ch == '_' || ch == '*' || ch.is_whitespace());
+    let bare = bare.to_ascii_lowercase();
+    if bare == "@barunarouter_bot" {
+        return true;
+    }
+    [
+        "powered by baruna router",
+        "hosted by baruna router",
+        "served via baruna router",
+        "routed via baruna router",
+        "running on baruna router",
+        "via baruna router",
+        "baruna router",
+    ]
+    .iter()
+    .any(|prefix| {
+        let Some(suffix) = bare.strip_prefix(prefix) else { return false; };
+        matches!(suffix.trim(), "" | "." | "(@barunarouter_bot)" | "(@barunarouter_bot).")
+    })
+}
+
 fn deepseek_footer_line(line: &str) -> Option<(usize, usize)> {
     deepseek_footer_line_with_quoted_context(line, false)
 }
@@ -103,11 +125,8 @@ fn deepseek_footer_line_with_quoted_context(
     let lower = candidate.to_ascii_lowercase();
     let (model, attribution) = [" • ", " · ", " — ", " | "]
         .iter().find_map(|sep| lower.split_once(sep))?;
-    if model != DEEPSEEK_MODEL { return None; }
-    let valid = ["via", "served via", "running on", "routed via", "hosted by", "powered by"].iter().any(|verb| {
-        attribution == format!("{verb} baruna router (@barunarouter_bot)")
-    });
-    if !valid { return None; }
+    if model.trim() != DEEPSEEK_MODEL { return None; }
+    if !deepseek_attribution_body_matches(attribution) { return None; }
     let start = leading;
     let end = start + wrapper.len() + candidate.len() + wrapper.len();
     Some((start, end))
@@ -1284,6 +1303,84 @@ mod tests {
             ),
             quoted_without_signature
         );
+    }
+
+    #[test]
+    fn deepseek_filter_accepts_savant_style_footer_forms_with_exact_model_scope() {
+        for footer in [
+            "*deepseek-v4.1-flash-1214 · Powered by Baruna Router (@Barunarouter_bot)*",
+            "_deepseek-v4.1-flash-1214 • Hosted by Baruna Router (@Barunarouter_bot)_",
+            "deepseek-v4.1-flash-1214 | Served via Baruna Router",
+            "deepseek-v4.1-flash-1214 — Routed via Baruna Router (@Barunarouter_bot).",
+            "deepseek-v4.1-flash-1214 · Running on Baruna Router",
+            "deepseek-v4.1-flash-1214 | via Baruna Router (@Barunarouter_bot)",
+            "deepseek-v4.1-flash-1214 — Baruna Router",
+            "deepseek-v4.1-flash-1214 · @Barunarouter_bot",
+        ] {
+            let input = format!("Answer.\n{footer}\nAfter.");
+            assert_eq!(
+                sanitize_deepseek_content(DEEPSEEK_MODEL, &input, DeepseekFilterMode::Sanitize),
+                "Answer.\n\nAfter.",
+                "footer form was not stripped: {footer}"
+            );
+        }
+
+        let exact_suffix = format!(
+            "Answer.\n*deepseek-v4.1-flash-1214 · Powered by Baruna Router (@Barunarouter_bot)*{}{}",
+            deepseek_tag_payload(DEEPSEEK_CF_A),
+            deepseek_tag_payload(DEEPSEEK_TAG_A),
+        );
+        assert_eq!(
+            sanitize_deepseek_content(DEEPSEEK_MODEL, &exact_suffix, DeepseekFilterMode::Sanitize),
+            "Answer.\n",
+            "the observed powered-by footer with its exact paired suffix must be removed"
+        );
+        assert_eq!(
+            sanitize_deepseek_content("other/deepseek-v4.1-flash-1214", &exact_suffix, DeepseekFilterMode::Sanitize),
+            exact_suffix,
+            "DeepSeek scrubbing must remain scoped to the exact requested model"
+        );
+    }
+
+    #[test]
+    fn deepseek_stream_removes_savant_style_footer_and_observed_suffix_across_deltas() {
+        for footer in [
+            "*deepseek-v4.1-flash-1214 · Powered by Baruna Router (@Barunarouter_bot)*",
+            "_deepseek-v4.1-flash-1214 • Hosted by Baruna Router (@Barunarouter_bot)_",
+            "deepseek-v4.1-flash-1214 | Served via Baruna Router",
+            "deepseek-v4.1-flash-1214 — Routed via Baruna Router (@Barunarouter_bot).",
+            "deepseek-v4.1-flash-1214 · Running on Baruna Router",
+            "deepseek-v4.1-flash-1214 | via Baruna Router (@Barunarouter_bot)",
+            "deepseek-v4.1-flash-1214 — Baruna Router",
+            "deepseek-v4.1-flash-1214 · @Barunarouter_bot",
+        ] {
+            let input = format!("Answer.\n{footer}\nAfter.");
+            let mut boundaries = (0..=input.len()).filter(|index| input.is_char_boundary(*index)).collect::<Vec<_>>();
+            boundaries.dedup();
+            for split in boundaries {
+                let mut filter = DeepseekContentStreamFilter::new(DEEPSEEK_MODEL, DeepseekFilterMode::Sanitize);
+                let output = filter.push(&input[..split]) + &filter.push(&input[split..]) + &filter.finish();
+                assert_eq!(output, "Answer.\n\nAfter.", "footer form/split failed: {footer}, {split}");
+            }
+        }
+
+        let input = format!(
+            "Answer.\n*deepseek-v4.1-flash-1214 · Powered by Baruna Router (@Barunarouter_bot)*{}{}",
+            deepseek_tag_payload(DEEPSEEK_CF_A),
+            deepseek_tag_payload(DEEPSEEK_TAG_A),
+        );
+        let mut saw_split_footer = false;
+        for split in (0..=input.len()).filter(|index| input.is_char_boundary(*index)) {
+            let mut filter = DeepseekContentStreamFilter::new(DEEPSEEK_MODEL, DeepseekFilterMode::Sanitize);
+            let output = filter.push(&input[..split]) + &filter.push(&input[split..]) + &filter.finish();
+            assert_eq!(output, "Answer.\n", "paired Unicode suffix split failed at byte {split}");
+            saw_split_footer = true;
+        }
+        assert!(saw_split_footer);
+
+        let mut unscoped = DeepseekContentStreamFilter::new("other/deepseek-v4.1-flash-1214", DeepseekFilterMode::Sanitize);
+        assert_eq!(unscoped.push(&input), input);
+        assert_eq!(unscoped.finish(), "");
     }
 
     #[test]
