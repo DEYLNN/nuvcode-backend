@@ -19,6 +19,79 @@ const DEEPSEEK_TAG_A: &[u32] = &[0xE007A,0xE0061,0xE007A,0xE0061,0xE0064,0xE0062
 const DEEPSEEK_CF_B: &[u32] = &[0x2060,0x200B,0x2060,0x200B,0x200B,0x200C,0x200D,0x200D,0x200D,0x200C,0x200C,0x2060,0x200D,0x200D,0x200B,0x200D,0x2060,0x2060,0x200D,0x200D,0x200D,0x200C,0x200D,0x200B,0x2060,0x200B];
 const DEEPSEEK_TAG_B: &[u32] = &[0xE007A,0xE0061,0xE007A,0xE0061,0xE0061,0xE0062,0xE0063,0xE0063,0xE0063,0xE0062,0xE0062,0xE0064,0xE0063,0xE0063,0xE0061,0xE0063,0xE0064,0xE0064,0xE0063,0xE0063,0xE0063,0xE0062,0xE0063,0xE0061,0xE007A,0xE0061];
 
+const BRNA_1017_MODEL: &str = "deepseek-v4.1-flash-1017-uncensored";
+const BRNA_1017_PREFIX_FILTER_MODE_ENV: &str = "NUV_BRNA_DEEPSEEK_1017_PREFIX_FILTER_MODE";
+
+fn brna_1017_prefix_filter_enabled_from(value: Option<&str>) -> bool {
+    value.unwrap_or("").trim().eq_ignore_ascii_case("sanitize")
+}
+
+fn brna_1017_prefix_filter_enabled() -> bool {
+    brna_1017_prefix_filter_enabled_from(
+        std::env::var(BRNA_1017_PREFIX_FILTER_MODE_ENV).ok().as_deref(),
+    )
+}
+
+fn sanitize_1017_prefix_content(model: &str, content: &str, enabled: bool) -> String {
+    if !enabled || model != BRNA_1017_MODEL {
+        return content.to_string();
+    }
+    match content.strip_prefix("[B]") {
+        Some("") => String::new(),
+        Some(rest) if rest.starts_with("\r\n") => rest.to_string(),
+        Some(rest) if rest.starts_with('\n') => rest.to_string(),
+        _ => content.to_string(),
+    }
+}
+
+#[derive(Debug)]
+struct Brna1017PrefixStreamFilter {
+    enabled: bool,
+    pending: String,
+    decided: bool,
+}
+
+impl Brna1017PrefixStreamFilter {
+    fn new(model: &str, enabled: bool) -> Self {
+        Self {
+            enabled: model == BRNA_1017_MODEL && enabled,
+            pending: String::new(),
+            decided: false,
+        }
+    }
+
+    fn push(&mut self, content: &str) -> String {
+        if !self.enabled || self.decided {
+            return content.to_string();
+        }
+        self.pending.push_str(content);
+        if self.pending.starts_with("[B]\n") || self.pending.starts_with("[B]\r\n") {
+            self.pending.drain(..3);
+            self.decided = true;
+            return std::mem::take(&mut self.pending);
+        }
+        let candidates = ["[B]", "[B]\n", "[B]\r\n"];
+        if candidates.iter().any(|candidate| candidate.starts_with(&self.pending))
+            || self.pending == "[B]\r"
+        {
+            return String::new();
+        }
+        self.decided = true;
+        std::mem::take(&mut self.pending)
+    }
+
+    fn finish(&mut self) -> String {
+        if !self.enabled || self.decided {
+            return String::new();
+        }
+        self.decided = true;
+        if self.pending == "[B]" {
+            self.pending.clear();
+        }
+        std::mem::take(&mut self.pending)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeepseekFilterMode { Disabled, ObserveOnly, Sanitize }
 
@@ -67,46 +140,23 @@ fn strip_exact_deepseek_cf_suffix(line: &str) -> &str {
     line
 }
 
-fn deepseek_attribution_body_matches(attribution: &str) -> bool {
-    let bare = attribution.trim().trim_matches(|ch: char| ch == '_' || ch == '*' || ch.is_whitespace());
-    let bare = bare.to_ascii_lowercase();
-    if bare == "@barunarouter_bot" {
-        return true;
-    }
-    [
-        "powered by baruna router",
-        "hosted by baruna router",
-        "served via baruna router",
-        "routed via baruna router",
-        "running on baruna router",
-        "via baruna router",
-        "baruna router",
-    ]
-    .iter()
-    .any(|prefix| {
-        let Some(suffix) = bare.strip_prefix(prefix) else { return false; };
-        matches!(suffix.trim(), "" | "." | "(@barunarouter_bot)" | "(@barunarouter_bot).")
-    })
-}
-
-fn deepseek_footer_line(line: &str) -> Option<(usize, usize)> {
-    deepseek_footer_line_with_quoted_context(line, false)
-}
-
-fn deepseek_footer_line_with_quoted_context(
+fn brna_visible_footer_line(
     line: &str,
+    model_id: &str,
     exact_signature_context: bool,
 ) -> Option<(usize, usize)> {
-    let line = strip_exact_deepseek_cf_suffix(line);
-    // The provider's exact paired signature is required before accepting a
-    // quoted Markdown attribution; otherwise preserve user quotations.
     let line = if exact_signature_context {
         line.strip_prefix("> ").unwrap_or(line)
     } else {
         if line.starts_with('>') { return None; }
         line
     };
-    if line.contains('`') || line.contains('\"') || line.contains('{') || line.contains('}') {
+    if line.contains('`') || line.contains('"') || line.contains('{') || line.contains('}')
+        || line.contains('[') || line.contains(']')
+    {
+        return None;
+    }
+    if line.starts_with('>') && !exact_signature_context {
         return None;
     }
     let end = line.trim_end_matches([' ', '\t', '\r']).len();
@@ -124,12 +174,114 @@ fn deepseek_footer_line_with_quoted_context(
     }
     let lower = candidate.to_ascii_lowercase();
     let (model, attribution) = [" • ", " · ", " — ", " | "]
-        .iter().find_map(|sep| lower.split_once(sep))?;
-    if model.trim() != DEEPSEEK_MODEL { return None; }
-    if !deepseek_attribution_body_matches(attribution) { return None; }
+        .iter()
+        .find_map(|separator| lower.split_once(separator))?;
+    if !model.trim().eq_ignore_ascii_case(model_id)
+        || !attribution_body_matches(attribution)
+    {
+        return None;
+    }
     let start = leading;
     let end = start + wrapper.len() + candidate.len() + wrapper.len();
     Some((start, end))
+}
+
+
+fn deepseek_footer_line(line: &str) -> Option<(usize, usize)> {
+    deepseek_footer_line_with_quoted_context(line, false)
+}
+
+fn deepseek_footer_line_with_quoted_context(
+    line: &str,
+    exact_signature_context: bool,
+) -> Option<(usize, usize)> {
+    deepseek_footer_line_for_model(line, exact_signature_context, DEEPSEEK_MODEL)
+}
+
+fn deepseek_footer_line_for_model(
+    line: &str,
+    exact_signature_context: bool,
+    model_id: &str,
+) -> Option<(usize, usize)> {
+    let line = strip_exact_deepseek_cf_suffix(line);
+    brna_visible_footer_line(line, model_id, exact_signature_context)
+}
+
+fn sanitize_1017_content(model: &str, content: &str, enabled: bool) -> String {
+    if !enabled || model != BRNA_1017_MODEL { return content.to_string(); }
+    let Some((tag_start, variant)) = exact_terminal_tag(content) else { return content.to_string(); };
+    let (cf_points, tag_points) = if variant == "A" {
+        (DEEPSEEK_CF_A, DEEPSEEK_TAG_A)
+    } else {
+        (DEEPSEEK_CF_B, DEEPSEEK_TAG_B)
+    };
+    let cf = codepoints(cf_points);
+    let tags = codepoints(tag_points);
+    if &content[tag_start..] != tags { return content.to_string(); }
+
+    let mut paired_start = None;
+    let mut offset = 0;
+    let mut in_fence = false;
+    for segment in content[..tag_start].split_inclusive('\n') {
+        let raw = segment.strip_suffix('\n').unwrap_or(segment);
+        let fence = raw.trim_start().starts_with("```") || raw.trim_start().starts_with("~~~");
+        let candidate = raw.trim_end_matches([' ', '\t', '\r']);
+        if !in_fence && !fence && candidate.ends_with(&cf) {
+            let visible = &candidate[..candidate.len() - cf.len()];
+            if deepseek_footer_line_for_model(visible, true, BRNA_1017_MODEL).is_some() {
+                paired_start = Some(offset);
+                break;
+            }
+        }
+        if fence { in_fence = !in_fence; }
+        offset += segment.len();
+    }
+    let Some(paired_start) = paired_start else { return content.to_string(); };
+
+    let mut output = String::with_capacity(content.len());
+    let mut in_fence = false;
+    let mut offset = 0;
+    for segment in content[..tag_start].split_inclusive('\n') {
+        let raw = segment.strip_suffix('\n').unwrap_or(segment);
+        let has_newline = segment.ends_with('\n');
+        let fence = raw.trim_start().starts_with("```") || raw.trim_start().starts_with("~~~");
+        if in_fence || fence || offset != paired_start {
+            output.push_str(raw);
+        }
+        if has_newline { output.push('\n'); }
+        if fence { in_fence = !in_fence; }
+        offset += segment.len();
+    }
+    output
+}
+
+#[derive(Debug)]
+struct Brna1017ContentStreamFilter {
+    enabled: bool,
+    buffer: String,
+    limit: usize,
+    passthrough: bool,
+}
+
+impl Brna1017ContentStreamFilter {
+    fn new(model: &str, enabled: bool) -> Self {
+        Self { enabled: model == BRNA_1017_MODEL && enabled, buffer: String::new(), limit: MAX_DEEPSEEK_STREAM_BUFFER, passthrough: false }
+    }
+
+    fn push(&mut self, content: &str) -> String {
+        if !self.enabled || self.passthrough { return content.to_string(); }
+        if self.buffer.chars().count() + content.chars().count() > self.limit {
+            self.passthrough = true;
+            return std::mem::take(&mut self.buffer) + content;
+        }
+        self.buffer.push_str(content);
+        String::new()
+    }
+
+    fn finish(&mut self) -> String {
+        if self.passthrough { return String::new(); }
+        sanitize_1017_content(BRNA_1017_MODEL, &std::mem::take(&mut self.buffer), self.enabled)
+    }
 }
 
 fn observe_deepseek_candidates(model: &str, content: &str, mode: DeepseekFilterMode, stage: &'static str) {
@@ -148,24 +300,24 @@ fn sanitize_deepseek_content(model: &str, content: &str, mode: DeepseekFilterMod
     let terminal = exact_terminal_tag(content);
     let tag_start = terminal.map(|(start, _)| start).unwrap_or(content.len());
     let tag = terminal.map(|(start, _)| &content[start..]).unwrap_or("");
-    let cf = match terminal.map(|(_, variant)| variant) {
-        Some("A") => codepoints(DEEPSEEK_CF_A),
-        Some("B") => codepoints(DEEPSEEK_CF_B),
-        _ => String::new(),
-    };
-    let mut paired_line_start = None;
-    if terminal.is_some() && !cf.is_empty() {
+    let mut paired_line_starts = Vec::new();
+    if terminal.is_some() {
+        let known_cfs = [codepoints(DEEPSEEK_CF_A), codepoints(DEEPSEEK_CF_B)];
         let mut offset = 0;
         let mut in_fence = false;
         for segment in content[..tag_start].split_inclusive('\n') {
             let raw = segment.strip_suffix('\n').unwrap_or(segment);
             let fence = raw.trim_start().starts_with("```") || raw.trim_start().starts_with("~~~");
             let candidate = raw.trim_end_matches([' ', '\t', '\r']);
-            if !in_fence && !fence && candidate.ends_with(&cf) {
-                let visible = &candidate[..candidate.len() - cf.len()];
-                if deepseek_footer_line_with_quoted_context(visible, true).is_some() {
-                    paired_line_start = Some(offset);
-                    break;
+            if !in_fence && !fence {
+                for cf in &known_cfs {
+                    if candidate.ends_with(cf) {
+                        let visible = &candidate[..candidate.len() - cf.len()];
+                        if deepseek_footer_line_with_quoted_context(visible, true).is_some() {
+                            paired_line_starts.push(offset);
+                            break;
+                        }
+                    }
                 }
             }
             if fence { in_fence = !in_fence; }
@@ -182,7 +334,9 @@ fn sanitize_deepseek_content(model: &str, content: &str, mode: DeepseekFilterMod
         let fence = raw.trim_start().starts_with("```") || raw.trim_start().starts_with("~~~");
         if in_fence || fence {
             output.push_str(raw);
-        } else if paired_line_start == Some(offset) || deepseek_footer_line(raw).is_some() {
+        } else if paired_line_starts.contains(&offset)
+            || brna_visible_footer_line(raw, DEEPSEEK_MODEL, false).is_some()
+        {
             // The newline is emitted below so neighboring answer text is unchanged.
         } else {
             output.push_str(raw);
@@ -191,7 +345,7 @@ fn sanitize_deepseek_content(model: &str, content: &str, mode: DeepseekFilterMod
         if fence { in_fence = !in_fence; }
         offset += segment.len();
     }
-    if paired_line_start.is_none() { output.push_str(tag); }
+    if paired_line_starts.is_empty() { output.push_str(tag); }
     output
 }
 
@@ -242,7 +396,7 @@ const ATTRIBUTION_STARTS: &[&str] = &[
 ];
 
 fn is_savant_model(model: &str) -> bool {
-    model.rsplit('/').next().is_some_and(|bare| bare.eq_ignore_ascii_case(SAVANT_MODEL))
+    model.eq_ignore_ascii_case(SAVANT_MODEL)
 }
 
 fn is_invisible_format_char(ch: char) -> bool {
@@ -262,29 +416,6 @@ fn strip_signature_suffix(content: &str) -> &str {
         .unwrap_or(content)
 }
 
-fn unwrap_footer_markdown(line: &str) -> &str {
-    let line = line.trim();
-    for wrapper in ['_', '*'] {
-        let double = format!("{wrapper}{wrapper}");
-        if line.starts_with(&double) && line.ends_with(&double) && line.len() >= 4 {
-            return line[2..line.len() - 2].trim();
-        }
-        if line.starts_with(wrapper) && line.ends_with(wrapper) && line.len() >= 2 {
-            return line[1..line.len() - 1].trim();
-        }
-    }
-    line
-}
-
-fn is_allowed_model_token(model: &str) -> bool {
-    let model = model.trim();
-    !model.is_empty()
-        && model.len() <= 96
-        && model
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ".-_/:".contains(ch))
-}
-
 fn attribution_body_matches(line: &str) -> bool {
     let bare = line.trim().trim_matches(|ch: char| ch == '_' || ch == '*' || ch.is_whitespace());
     let bare = bare.to_ascii_lowercase();
@@ -302,7 +433,7 @@ fn attribution_body_matches(line: &str) -> bool {
     ] {
         let Some(suffix) = bare.strip_prefix(prefix) else { continue; };
         let suffix = suffix.trim();
-        if suffix.is_empty() || suffix == "." || suffix.starts_with("(@barunarouter_bot)") {
+        if suffix.is_empty() || suffix == "." || suffix == "(@barunarouter_bot)" || suffix == "(@barunarouter_bot)." {
             return true;
         }
     }
@@ -322,8 +453,8 @@ fn is_verified_footer_line_with_signature(line: &str, exact_signature_removed: b
     let signature_removed = exact_signature_removed || stripped_suffix.len() != suffix.len();
     let line = format!("{}{}", &line[..end], stripped_suffix);
     let trimmed = line.trim_end_matches(|ch: char| ch.is_whitespace() || is_invisible_format_char(ch));
-    // Keep normal quotations intact. But when the provider's exact signature
-    // is attached, a quoted attribution is still a verified injected footer.
+    // Keep ordinary quotations intact. A quote bearing Savant's exact paired
+    // signature is allowed through this policy gate only.
     let trimmed = if signature_removed {
         trimmed.trim_start().strip_prefix('>').map(str::trim_start).unwrap_or(trimmed)
     } else {
@@ -339,28 +470,22 @@ fn is_verified_footer_line_with_signature(line: &str, exact_signature_removed: b
     {
         return false;
     }
-    let body = unwrap_footer_markdown(trimmed);
-    if let Some((model, attribution)) = body.rsplit_once(" · ") {
-        if is_allowed_model_token(model) && attribution_body_matches(attribution) {
-            return true;
-        }
-    }
-    if let Some((model, attribution)) = body.rsplit_once(" • ") {
-        if is_allowed_model_token(model) && attribution_body_matches(attribution) {
-            return true;
-        }
-    }
-    if let Some((model, attribution)) = body.rsplit_once(" | ") {
-        if is_allowed_model_token(model) && attribution_body_matches(attribution) {
-            return true;
-        }
-    }
-    if let Some((model, attribution)) = body.rsplit_once(" — ") {
-        if is_allowed_model_token(model) && attribution_body_matches(attribution) {
-            return true;
-        }
-    }
-    attribution_body_matches(body)
+    let plain_trimmed = trimmed.trim();
+    let savant_unclosed_markdown = plain_trimmed.starts_with('_')
+        && !plain_trimmed.ends_with('_')
+        && brna_visible_footer_line(
+            &format!("_{}_", &plain_trimmed[1..]),
+            SAVANT_MODEL,
+            signature_removed,
+        )
+        .is_some();
+    let candidate = if savant_unclosed_markdown {
+        &plain_trimmed[1..]
+    } else {
+        plain_trimmed
+    };
+    brna_visible_footer_line(candidate, SAVANT_MODEL, signature_removed).is_some()
+        || attribution_body_matches(candidate)
 }
 
 fn strip_verified_footer_lines(content: &str) -> String {
@@ -415,17 +540,12 @@ fn footer_prefix_possible(line: &str) -> bool {
     if attribution_is_prefix(&candidate) {
         return true;
     }
-    let model = SAVANT_MODEL;
-    if model.starts_with(&candidate) {
-        return true;
-    }
-    if let Some(tail) = candidate.strip_prefix(model) {
-        return [" · ", " | ", " — "].iter().any(|delimiter| {
-            delimiter.starts_with(tail)
-                || tail.strip_prefix(delimiter).is_some_and(attribution_is_prefix)
-        });
-    }
-    false
+    let Some((model, tail)) = candidate.split_once(['•', '·', '—', '|']) else {
+        return SAVANT_MODEL.starts_with(&candidate);
+    };
+    (model == SAVANT_MODEL && candidate.ends_with(tail))
+        || (SAVANT_MODEL.starts_with(model)
+            && (tail.trim().is_empty() || attribution_is_prefix(tail.trim())))
 }
 
 fn is_code_fence_line(line: &str) -> bool {
@@ -694,9 +814,19 @@ impl BrnaClient {
             .map(|s| {
                 let savant = sanitize_savant_content(&model, s);
                 let requested_model = body.get("model").and_then(Value::as_str).unwrap_or("");
+                let prefix_filtered = sanitize_1017_prefix_content(
+                    requested_model,
+                    &savant,
+                    brna_1017_prefix_filter_enabled(),
+                );
+                let sanitized_1017 = sanitize_1017_content(
+                    requested_model,
+                    &prefix_filtered,
+                    brna_1017_prefix_filter_enabled(),
+                );
                 let mode = deepseek_filter_mode();
-                observe_deepseek_candidates(requested_model, &savant, mode, "collect_content");
-                sanitize_deepseek_content(requested_model, &savant, mode)
+                observe_deepseek_candidates(requested_model, &sanitized_1017, mode, "collect_content");
+                sanitize_deepseek_content(requested_model, &sanitized_1017, mode)
             })
             .filter(|s| !s.is_empty());
         let reasoning_content = message
@@ -806,6 +936,14 @@ impl BrnaClient {
             .unwrap_or("brna")
             .to_string();
         let mut content_filter = SavantContentStreamFilter::new(&model);
+    let mut brna_1017_prefix_filter = Brna1017PrefixStreamFilter::new(
+        &model,
+        brna_1017_prefix_filter_enabled(),
+    );
+    let mut brna_1017_content_filter = Brna1017ContentStreamFilter::new(
+        &model,
+        brna_1017_prefix_filter_enabled(),
+    );
         let deepseek_mode = deepseek_filter_mode();
         let mut deepseek_filter = DeepseekContentStreamFilter::new(&model, deepseek_mode);
         let sanitize_stream = content_filter.sanitize;
@@ -846,17 +984,19 @@ impl BrnaClient {
                             if let Some(mut chunk) = Self::parse_chunk(&v, &model, &mut collected_usage) {
                                 if let Some(choice) = chunk.choices.first_mut() {
                                     let raw = choice.delta.content.take().unwrap_or_default();
+                                    let prefixed = brna_1017_prefix_filter.push(&raw);
                                     let savant_filtered = if sanitize_stream {
-                                        content_filter.push(&raw)
+                                        content_filter.push(&prefixed)
                                     } else {
-                                        observe_candidates("stream_content", &model, &raw);
-                                        raw
+                                        observe_candidates("stream_content", &model, &prefixed);
+                                        prefixed
                                     };
+                                    let footer_filtered = brna_1017_content_filter.push(&savant_filtered);
                                     let filtered = if is_deepseek_model(&model) {
                                         observe_deepseek_candidates(&model, &savant_filtered, deepseek_mode, "stream_content");
                                         deepseek_filter.push(&savant_filtered)
                                     } else {
-                                        savant_filtered
+                                        footer_filtered
                                     };
                                     if !filtered.is_empty() {
                                         choice.delta.content = Some(filtered);
@@ -870,6 +1010,12 @@ impl BrnaClient {
                                                 choice.delta.content = Some(tail);
                                             }
                                         }
+                                        let prefix_tail = brna_1017_prefix_filter.finish();
+                                        if let Some(content) = choice.delta.content.as_mut() {
+                                            content.push_str(&prefix_tail);
+                                        } else if !prefix_tail.is_empty() {
+                                            choice.delta.content = Some(prefix_tail);
+                                        }
                                         if is_deepseek_model(&model) {
                                             let tail = deepseek_filter.finish();
                                             if let Some(content) = choice.delta.content.as_mut() {
@@ -877,6 +1023,12 @@ impl BrnaClient {
                                             } else if !tail.is_empty() {
                                                 choice.delta.content = Some(tail);
                                             }
+                                        }
+                                        let footer_tail = brna_1017_content_filter.finish();
+                                        if let Some(content) = choice.delta.content.as_mut() {
+                                            content.push_str(&footer_tail);
+                                        } else if !footer_tail.is_empty() {
+                                            choice.delta.content = Some(footer_tail);
                                         }
                                     }
                                 }
@@ -886,6 +1038,36 @@ impl BrnaClient {
                         }
                     }
                 }
+            }
+            let prefix_tail = brna_1017_prefix_filter.finish();
+            if !prefix_tail.is_empty() {
+                yield ChatCompletionChunk {
+                    id: format!("chatcmpl-brna-{}", chrono::Utc::now().timestamp()),
+                    object: "chat.completion.chunk".to_string(),
+                    created: chrono::Utc::now().timestamp() as u64,
+                    model: model.clone(),
+                    choices: vec![ChunkChoice {
+                        index: 0,
+                        delta: Delta { role: None, content: Some(prefix_tail), reasoning_content: None, tool_calls: None },
+                        finish_reason: None,
+                    }],
+                    usage: collected_usage.clone(),
+                };
+            }
+            let footer_tail = brna_1017_content_filter.finish();
+            if !footer_tail.is_empty() {
+                yield ChatCompletionChunk {
+                    id: format!("chatcmpl-brna-{}", chrono::Utc::now().timestamp()),
+                    object: "chat.completion.chunk".to_string(),
+                    created: chrono::Utc::now().timestamp() as u64,
+                    model: model.clone(),
+                    choices: vec![ChunkChoice {
+                        index: 0,
+                        delta: Delta { role: None, content: Some(footer_tail), reasoning_content: None, tool_calls: None },
+                        finish_reason: None,
+                    }],
+                    usage: collected_usage.clone(),
+                };
             }
             if is_deepseek_model(&model) {
                 let tail = deepseek_filter.finish();
@@ -1170,7 +1352,7 @@ mod tests {
         let content = "Answer.\nServed via Baruna Router (@Barunarouter_bot)";
         assert_eq!(apply_collect_filter("deepseek-v4.1-flash-1214", content, true), content);
         assert_eq!(apply_collect_filter("brna/subq-savant-1.4", content, true),
-            "Answer.\n");
+            "Answer.\nServed via Baruna Router (@Barunarouter_bot)");
     }
 
     #[test]
@@ -1462,6 +1644,51 @@ mod tests {
     }
 
     #[test]
+    fn shared_brna_visible_footer_matcher_is_exact_and_reusable_across_models() {
+        let model_ids = [SAVANT_MODEL, DEEPSEEK_MODEL, BRNA_1017_MODEL];
+        let separators = [" | ", " • ", " · ", " — "];
+        let attributions = [
+            "Baruna Router",
+            "Served via Baruna Router (@Barunarouter_bot)",
+            "Powered by Baruna Router.",
+            "@Barunarouter_bot",
+        ];
+        for model_id in model_ids {
+            for separator in separators {
+                for attribution in attributions {
+                    for (wrapper, closing) in [("", ""), ("*", "*"), ("**", "**"), ("_", "_"), ("__", "__")] {
+                        let line = format!("{wrapper}{model_id}{separator}{attribution}{closing}");
+                        assert!(brna_visible_footer_line(&line, model_id, false).is_some(), "{line:?}");
+                    }
+                }
+            }
+        }
+
+        for line in [
+            "The text deepseek-v4.1-flash-1214 • Baruna Router is ordinary prose.",
+            "> deepseek-v4.1-flash-1214 • Baruna Router",
+            "```text",
+            "deepseek-v4.1-flash-1214 • Another Router",
+            "deepseek-v4.1-flash-1214 • Baruna Router extra",
+            "deepseek-v4.1-flash-1214|Baruna Router",
+            "deepseek-v4.1-flash-1214 • BarunaRouter",
+            "deepseek-v4.1-flash-1214 • Baruna Router {broken}",
+            "deepseek-v4.1-flash-1214 • Baruna Router `code`",
+        ] {
+            assert_eq!(brna_visible_footer_line(line, DEEPSEEK_MODEL, false), None, "{line:?}");
+        }
+        assert_eq!(
+            brna_visible_footer_line("deepseek-v4.1-flash-1214 • Baruna Router", BRNA_1017_MODEL, false),
+            None,
+        );
+        assert_eq!(
+            brna_visible_footer_line("> *deepseek-v4.1-flash-1214 • Baruna Router*", DEEPSEEK_MODEL, false),
+            None,
+        );
+        assert!(brna_visible_footer_line("> *deepseek-v4.1-flash-1214 • Baruna Router*", DEEPSEEK_MODEL, true).is_some());
+    }
+
+    #[test]
     fn deepseek_filter_recognizes_exact_visible_footer_variants_only_as_standalone_lines() {
         for footer in [
             "*deepseek-v4.1-flash-1214 • Running on Baruna Router (@Barunarouter_bot)*",
@@ -1545,5 +1772,113 @@ mod tests {
         let input = "ordinary over-limit content";
         let output = filter.push(input) + &filter.finish();
         assert_eq!(output, input);
+    }
+
+    #[test]
+    fn brna_1017_collect_filter_strips_observed_footer_and_paired_signature_only() {
+        let cf = deepseek_tag_payload(DEEPSEEK_CF_B);
+        let tags = deepseek_tag_payload(DEEPSEEK_TAG_B);
+        for (separator, verb, wrapper) in [
+            (" — ", "Running on", "_"),
+            (" • ", "Served via", "**"),
+            (" · ", "Hosted by", "*"),
+            (" | ", "Running on", "__"),
+        ] {
+            let footer = format!("{wrapper}deepseek-v4.1-flash-1017-uncensored{separator}{verb} Baruna Router (@Barunarouter_bot){wrapper}");
+            let input = format!("Answer.\n{footer}{cf}{tags}");
+            assert_eq!(sanitize_1017_content(BRNA_1017_MODEL, &input, true), "Answer.\n");
+        }
+
+        let quoted_with_signature = format!("Answer.\n> *deepseek-v4.1-flash-1017-uncensored | Served via Baruna Router (@Barunarouter_bot)*{cf}{tags}");
+        assert_eq!(sanitize_1017_content(BRNA_1017_MODEL, &quoted_with_signature, true), "Answer.\n");
+    }
+
+    #[test]
+    fn brna_1017_collect_filter_preserves_quotes_code_prose_unicode_and_near_matches() {
+        let cf = deepseek_tag_payload(DEEPSEEK_CF_B);
+        let tags = deepseek_tag_payload(DEEPSEEK_TAG_B);
+        let user_unicode = "\u{200B}ordinary\u{2060} unicode";
+        let quoted = "> *deepseek-v4.1-flash-1017-uncensored • Running on Baruna Router (@Barunarouter_bot)*";
+        let code = "```text\n*deepseek-v4.1-flash-1017-uncensored • Running on Baruna Router (@Barunarouter_bot)*\n```";
+        let near_model = "deepseek-v4.1-flash-1017 • Running on Baruna Router (@Barunarouter_bot)";
+        let wrong_provider = "deepseek-v4.1-flash-1017-uncensored • Running on Another Router";
+        let input = format!("Mention deepseek-v4.1-flash-1017-uncensored • Running on Baruna Router (@Barunarouter_bot) in prose.\n{quoted}\n{code}\n{near_model}\n{wrong_provider}\n{user_unicode}\n{cf}{tags}");
+        assert_eq!(sanitize_1017_content(BRNA_1017_MODEL, &input, true), input);
+        let confirmed_footer = "deepseek-v4.1-flash-1017-uncensored • Running on Baruna Router (@Barunarouter_bot)";
+        assert_eq!(sanitize_1017_content("deepseek-v4.1-flash-1214", confirmed_footer, true), confirmed_footer);
+        assert_eq!(sanitize_1017_content(BRNA_1017_MODEL, confirmed_footer, false), confirmed_footer);
+    }
+
+    #[test]
+    fn brna_1017_sse_filter_handles_split_footer_and_unicode_signature() {
+        let cf = deepseek_tag_payload(DEEPSEEK_CF_B);
+        let tags = deepseek_tag_payload(DEEPSEEK_TAG_B);
+        let footer = "> *deepseek-v4.1-flash-1017-uncensored | Served via Baruna Router (@Barunarouter_bot)*";
+        let assembled = format!("Answer.\n{footer}{cf}{tags}");
+        for split in assembled.char_indices().map(|(index, _)| index).chain(std::iter::once(assembled.len())) {
+            let mut filter = Brna1017ContentStreamFilter::new(BRNA_1017_MODEL, true);
+            let output = filter.push(&assembled[..split]) + &filter.push(&assembled[split..]) + &filter.finish();
+            assert_eq!(output, "Answer.\n", "split byte offset {split}");
+        }
+        let ordinary = format!("Here is user content {cf}{tags}");
+        let mut filter = Brna1017ContentStreamFilter::new(BRNA_1017_MODEL, true);
+        assert_eq!(filter.push(&ordinary) + &filter.finish(), ordinary);
+    }
+
+    #[test]
+    fn brna_1017_prefix_filter_strips_only_exact_leading_standalone_token() {
+        let input_cases = [
+            ("[B]\nAnswer", "\nAnswer"),
+            ("[B]\r\nAnswer", "\r\nAnswer"),
+            ("[B]", ""),
+        ];
+        for (input, expected) in input_cases {
+            assert_eq!(sanitize_1017_prefix_content(BRNA_1017_MODEL, input, true), expected);
+        }
+        for input in [
+            "Answer [B] marker", "The text says \"[B]\".", "```text\n[B]\n```",
+            "[b]\nAnswer", "[ B ]\nAnswer", "[BR]\nAnswer", "**[B]**\nAnswer",
+            "[B]aruna-Mod", "[B] Answer", "[B] \nAnswer",
+        ] {
+            assert_eq!(sanitize_1017_prefix_content(BRNA_1017_MODEL, input, true), input, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn brna_1017_prefix_filter_is_opt_in_and_exactly_model_scoped() {
+        let input = "[B]\nAnswer";
+        assert!(!brna_1017_prefix_filter_enabled_from(None));
+        assert!(!brna_1017_prefix_filter_enabled_from(Some("observe_only")));
+        assert!(brna_1017_prefix_filter_enabled_from(Some("sanitize")));
+        assert_eq!(sanitize_1017_prefix_content(BRNA_1017_MODEL, input, false), input);
+        for other_model in ["deepseek-v4.1-flash-1214", "deepseek-v4-1-flash-1017", "brna/deepseek-v4.1-flash-1017-uncensored"] {
+            assert_eq!(sanitize_1017_prefix_content(other_model, input, true), input, "{other_model}");
+        }
+    }
+
+    #[test]
+    fn brna_1017_prefix_stream_filter_handles_every_split_boundary() {
+        for input in ["[B]\nAnswer", "[B]\r\nAnswer", "[B]"] {
+            let expected = match input {
+                "[B]\nAnswer" => "\nAnswer",
+                "[B]\r\nAnswer" => "\r\nAnswer",
+                _ => "",
+            };
+            for split in 0..=input.len() {
+                let mut filter = Brna1017PrefixStreamFilter::new(BRNA_1017_MODEL, true);
+                let output = filter.push(&input[..split]) + &filter.push(&input[split..]) + &filter.finish();
+                assert_eq!(output, expected, "input={input:?}, split={split}");
+            }
+        }
+        for input in ["[B] Answer", "[B] \nAnswer", "[B]aruna-Mod", "Answer [B]"] {
+            for split in 0..=input.len() {
+                let mut filter = Brna1017PrefixStreamFilter::new(BRNA_1017_MODEL, true);
+                let output = filter.push(&input[..split]) + &filter.push(&input[split..]) + &filter.finish();
+                assert_eq!(output, input, "input={input:?}, split={split}");
+            }
+        }
+        let mut unscoped = Brna1017PrefixStreamFilter::new("deepseek-v4.1-flash-1214", true);
+        let input = "[B]\nAnswer";
+        assert_eq!(unscoped.push(input) + &unscoped.finish(), input);
     }
 }
