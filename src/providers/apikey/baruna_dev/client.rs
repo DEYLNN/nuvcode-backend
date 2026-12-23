@@ -1267,6 +1267,19 @@ mod tests {
             "Answer.\n\nAfter."
         );
 
+        let routed_footer = "_deepseek-v4.1-flash-1214 • Routed via Baruna Router (@Barunarouter_bot)_";
+        let cf = deepseek_tag_payload(DEEPSEEK_CF_A);
+        let tags = deepseek_tag_payload(DEEPSEEK_TAG_A);
+        let reported_leak_shape = format!("Answer.\n{routed_footer}{cf}{tags}");
+        assert_eq!(
+            sanitize_deepseek_content(
+                "deepseek-v4.1-flash-1214",
+                &reported_leak_shape,
+                DeepseekFilterMode::Sanitize,
+            ),
+            "Answer.\n"
+        );
+
         let cf = deepseek_tag_payload(DEEPSEEK_CF_A);
         let tags = deepseek_tag_payload(DEEPSEEK_TAG_A);
         let paired = format!("Answer.\n{footer}{cf}{tags}");
