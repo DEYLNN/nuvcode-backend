@@ -21,10 +21,14 @@ impl CbaiClient {
     pub fn new() -> Self {
         Self {
             http: Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(constants::DEFAULT_TIMEOUT_SECS))
+                .connect_timeout(std::time::Duration::from_secs(
+                    constants::DEFAULT_TIMEOUT_SECS,
+                ))
                 .build()
                 .expect("HTTP client"),
-            first_chunk_timeout: std::time::Duration::from_secs(constants::STREAM_FIRST_CHUNK_TIMEOUT_SECS),
+            first_chunk_timeout: std::time::Duration::from_secs(
+                constants::STREAM_FIRST_CHUNK_TIMEOUT_SECS,
+            ),
             stall_timeout: std::time::Duration::from_secs(constants::STREAM_STALL_TIMEOUT_SECS),
         }
     }
@@ -36,7 +40,9 @@ impl CbaiClient {
     ) -> reqwest::RequestBuilder {
         use std::time::{SystemTime, UNIX_EPOCH};
 
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
         let req_id = format!("{:x}", now.as_nanos());
         let conv_id = uuid_v4_simple();
         let conv_msg_id = uuid_v4_simple();
@@ -78,7 +84,9 @@ impl CbaiClient {
         cred: &CbaiOAuthCredential,
     ) -> Result<ChatCompletionResponse, GatewayError> {
         if cred.access_token.is_empty() {
-            return Err(GatewayError::ProviderError("CodeBuddy: access_token missing".into()));
+            return Err(GatewayError::ProviderError(
+                "CodeBuddy: access_token missing".into(),
+            ));
         }
         let resp = self
             .headers(self.http.post(constants::CHAT_URL), cred)
@@ -108,10 +116,16 @@ impl CbaiClient {
         let mut finish_reason = None;
         let mut usage = None;
         for line in text.lines() {
-            let Some(data) = line.trim().strip_prefix("data:") else { continue };
+            let Some(data) = line.trim().strip_prefix("data:") else {
+                continue;
+            };
             let data = data.trim();
-            if data == "[DONE]" { continue; }
-            let Ok(chunk) = serde_json::from_str::<Value>(data) else { continue };
+            if data == "[DONE]" {
+                continue;
+            }
+            let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
             id = chunk["id"].as_str().unwrap_or_default().to_string();
             model = chunk["model"].as_str().unwrap_or(&model).to_string();
             created = chunk["created"].as_u64().unwrap_or_default();
@@ -125,19 +139,27 @@ impl CbaiClient {
             if let Some(u) = chunk.get("usage") {
                 if !u.is_null() {
                     usage = Some(crate::types::chat::Usage {
-                        prompt_tokens: u.get("prompt_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
-                        completion_tokens: u.get("completion_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
-                        total_tokens: u.get("total_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
+                        prompt_tokens: u.get("prompt_tokens").and_then(|n| n.as_u64()).unwrap_or(0)
+                            as u32,
+                        completion_tokens: u
+                            .get("completion_tokens")
+                            .and_then(|n| n.as_u64())
+                            .unwrap_or(0) as u32,
+                        total_tokens: u.get("total_tokens").and_then(|n| n.as_u64()).unwrap_or(0)
+                            as u32,
                     });
                 }
             }
         }
         if id.is_empty() {
-            return Err(GatewayError::ProviderError(format!("CodeBuddy parse: expected JSON or SSE — body: {}", &text[..text.len().min(200)])));
+            return Err(GatewayError::ProviderError(format!(
+                "CodeBuddy parse: expected JSON or SSE — body: {}",
+                &text[..text.len().min(200)]
+            )));
         }
         let message = crate::types::chat::Message {
             role: "assistant".into(),
-            content: Some(content),
+            content: Some(content.into()),
             reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
             tool_calls: None,
             tool_call_id: None,
@@ -148,7 +170,11 @@ impl CbaiClient {
             object: "chat.completion".into(),
             created,
             model,
-            choices: vec![crate::types::chat::Choice { index: 0, message, finish_reason }],
+            choices: vec![crate::types::chat::Choice {
+                index: 0,
+                message,
+                finish_reason,
+            }],
             usage,
         })
     }
@@ -159,7 +185,9 @@ impl CbaiClient {
         cred: &CbaiOAuthCredential,
     ) -> Result<BoxStream<'static, Result<ChatCompletionChunk, GatewayError>>, GatewayError> {
         if cred.access_token.is_empty() {
-            return Err(GatewayError::ProviderError("CodeBuddy: access_token missing".into()));
+            return Err(GatewayError::ProviderError(
+                "CodeBuddy: access_token missing".into(),
+            ));
         }
         let response = self
             .headers(self.http.post(constants::CHAT_URL), cred)
@@ -178,7 +206,11 @@ impl CbaiClient {
             });
         }
 
-        let _model = body.get("model").and_then(|v| v.as_str()).unwrap_or("model").to_string();
+        let _model = body
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("model")
+            .to_string();
         let mut upstream = response.bytes_stream();
         let ft = self.first_chunk_timeout;
         let st = self.stall_timeout;

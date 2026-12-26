@@ -70,8 +70,7 @@ pub async fn inject(db: &PgPool, messages: &mut Vec<Message>) {
     // Prepend to existing system message — primacy effect: model reads concise rule first
     if let Some(sys) = messages.iter_mut().find(|m| m.role == "system") {
         if let Some(ref mut content) = sys.content {
-            let new_content = format!("{}\n\n{}", prompt, content);
-            *content = new_content;
+            content.prepend_text(prompt);
             return;
         }
     }
@@ -81,11 +80,44 @@ pub async fn inject(db: &PgPool, messages: &mut Vec<Message>) {
         0,
         Message {
             role: "system".to_string(),
-            content: Some(prompt.to_string()),
+            content: Some(prompt.to_string().into()),
             tool_calls: None,
             tool_call_id: None,
             name: None,
             reasoning_content: None,
         },
     );
+}
+
+#[cfg(test)]
+mod vision_tests {
+    use super::*;
+    use crate::types::chat::MessageContent;
+    use serde_json::json;
+
+    fn msg(content: serde_json::Value) -> Message {
+        serde_json::from_value(json!({"role": "system", "content": content})).unwrap()
+    }
+
+    #[test]
+    fn prepend_keeps_image_parts() {
+        let mut messages = vec![msg(json!([
+            {"type": "text", "text": "rules"},
+            {"type": "image_url", "image_url": {"url": "https://x/y.png"}}
+        ]))];
+        let content = messages[0].content.as_mut().unwrap();
+        content.prepend_text("SYS");
+        let parts = content.parts().unwrap();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].text(), Some("SYS"));
+        assert_eq!(parts[1].text(), Some("rules"));
+        assert!(parts[2].is_image());
+    }
+
+    #[test]
+    fn prepend_on_text_still_concatenates() {
+        let mut c = MessageContent::Text("old".into());
+        c.prepend_text("new");
+        assert_eq!(c.text_lossy(), "new\n\nold");
+    }
 }

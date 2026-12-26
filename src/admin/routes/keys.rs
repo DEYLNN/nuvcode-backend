@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
-use axum::{extract::{Query, State}, Json};
+use axum::{
+    extract::{Query, State},
+    Json,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -25,7 +28,9 @@ pub struct KeysQuery {
 /// `Option<bool>` default serde only accepts "true"/"false" — that's too strict
 /// for query strings. FE often sends "1" / "0" as truthy shorthand.
 fn deserialize_optional_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
-where D: serde::Deserializer<'de> {
+where
+    D: serde::Deserializer<'de>,
+{
     use serde::de::Error;
     let s: Option<String> = Option::deserialize(deserializer)?;
     Ok(s.map(|v| {
@@ -85,16 +90,23 @@ pub async fn api_list_keys(
         where_sql.push_str(" AND is_active = false");
     }
     if q.only_problem.unwrap_or(false) {
-        where_sql.push_str(" AND (last_error_status IS NOT NULL OR last_error_message IS NOT NULL)");
+        where_sql
+            .push_str(" AND (last_error_status IS NOT NULL OR last_error_message IS NOT NULL)");
     }
-    let status_code_filter: Option<i64> = q.status_code.as_ref().and_then(|s| s.parse::<i64>().ok());
+    let status_code_filter: Option<i64> =
+        q.status_code.as_ref().and_then(|s| s.parse::<i64>().ok());
     if status_code_filter.is_some() {
         where_sql.push_str(&format!(" AND last_error_status = ${bind_idx}"));
         bind_idx += 1;
     }
     // Text search — matches provider_id, label, or key_type. Used by the
     // Auth Files search box. Like-wrapped so partial matches work.
-    let query_filter = q.query.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()).map(|s| format!("%{s}%"));
+    let query_filter = q
+        .query
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{s}%"));
     if query_filter.is_some() {
         where_sql.push_str(&format!(" AND (provider_id LIKE ${bind_idx} OR label LIKE ${bind_idx} OR COALESCE(key_type,'') LIKE ${bind_idx})"));
         bind_idx += 1;
@@ -109,16 +121,45 @@ pub async fn api_list_keys(
 
     // Count with binds
     let mut count_q = sqlx::query_scalar::<_, i64>(&count_sql);
-    if let Some(pid) = &q.provider_id { count_q = count_q.bind(pid); }
-    if let Some(sc) = status_code_filter { count_q = count_q.bind(sc); }
-    if let Some(qf) = &query_filter { count_q = count_q.bind(qf).bind(qf).bind(qf); }
+    if let Some(pid) = &q.provider_id {
+        count_q = count_q.bind(pid);
+    }
+    if let Some(sc) = status_code_filter {
+        count_q = count_q.bind(sc);
+    }
+    if let Some(qf) = &query_filter {
+        count_q = count_q.bind(qf).bind(qf).bind(qf);
+    }
     let total: i64 = count_q.fetch_one(&state.db).await.unwrap_or(0);
 
     // List with binds + LIMIT/OFFSET
-    let mut list_q = sqlx::query_as::<_, (String, String, Option<String>, String, String, bool, Option<String>, Option<i64>, Option<String>, Option<String>, i64, i64, String)>(&list_sql);
-    if let Some(pid) = &q.provider_id { list_q = list_q.bind(pid); }
-    if let Some(sc) = status_code_filter { list_q = list_q.bind(sc); }
-    if let Some(qf) = &query_filter { list_q = list_q.bind(qf).bind(qf).bind(qf); }
+    let mut list_q = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            bool,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            i64,
+            i64,
+            String,
+        ),
+    >(&list_sql);
+    if let Some(pid) = &q.provider_id {
+        list_q = list_q.bind(pid);
+    }
+    if let Some(sc) = status_code_filter {
+        list_q = list_q.bind(sc);
+    }
+    if let Some(qf) = &query_filter {
+        list_q = list_q.bind(qf).bind(qf).bind(qf);
+    }
     let rows = list_q
         .bind(per_page)
         .bind(offset)
@@ -126,38 +167,99 @@ pub async fn api_list_keys(
         .await
         .unwrap_or_default();
 
-    let keys = rows.into_iter().map(|(id, provider_id, label, key_type, key_value, is_active, locked_until, last_error_status, last_error_message, last_error_at, backoff_level, consecutive_error_count, created_at)| {
-        let preview = if key_value.len() > 12 {
-            format!("{}...{}", &key_value[..6], &key_value[key_value.len() - 4..])
-        } else {
-            key_value.clone()
-        };
-        let oauth: serde_json::Value = serde_json::from_str(&key_value).unwrap_or_default();
-        let expires_at = oauth
-            .get("expires_at")
-            .or_else(|| oauth.get("expiresAt"))
-            .map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()))
-            .unwrap_or_default();
-        let email = oauth.get("email").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
-        let plan = oauth.get("plan").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
-        let account_id = oauth
-            .get("account_id")
-            .or_else(|| oauth.get("accountId"))
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_owned();
-        KeyListItem {
-            id, provider_id, label, key_type, is_active,
-            key_preview: preview, key_value,
-            locked_until, last_error_status, last_error_message, last_error_at, backoff_level, consecutive_error_count, created_at,
-            email, plan, account_id,
-            has_refresh: oauth.get("refresh_token").or_else(|| oauth.get("refreshToken")).and_then(|v| v.as_str()).is_some_and(|v| !v.is_empty()),
-            has_access: oauth.get("access_token").or_else(|| oauth.get("accessToken")).and_then(|v| v.as_str()).is_some_and(|v| !v.is_empty()),
-            expires_at,
-        }
-    }).collect();
+    let keys = rows
+        .into_iter()
+        .map(
+            |(
+                id,
+                provider_id,
+                label,
+                key_type,
+                key_value,
+                is_active,
+                locked_until,
+                last_error_status,
+                last_error_message,
+                last_error_at,
+                backoff_level,
+                consecutive_error_count,
+                created_at,
+            )| {
+                let preview = if key_value.len() > 12 {
+                    format!(
+                        "{}...{}",
+                        &key_value[..6],
+                        &key_value[key_value.len() - 4..]
+                    )
+                } else {
+                    key_value.clone()
+                };
+                let oauth: serde_json::Value = serde_json::from_str(&key_value).unwrap_or_default();
+                let expires_at = oauth
+                    .get("expires_at")
+                    .or_else(|| oauth.get("expiresAt"))
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| v.to_string())
+                    })
+                    .unwrap_or_default();
+                let email = oauth
+                    .get("email")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let plan = oauth
+                    .get("plan")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let account_id = oauth
+                    .get("account_id")
+                    .or_else(|| oauth.get("accountId"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                KeyListItem {
+                    id,
+                    provider_id,
+                    label,
+                    key_type,
+                    is_active,
+                    key_preview: preview,
+                    key_value,
+                    locked_until,
+                    last_error_status,
+                    last_error_message,
+                    last_error_at,
+                    backoff_level,
+                    consecutive_error_count,
+                    created_at,
+                    email,
+                    plan,
+                    account_id,
+                    has_refresh: oauth
+                        .get("refresh_token")
+                        .or_else(|| oauth.get("refreshToken"))
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|v| !v.is_empty()),
+                    has_access: oauth
+                        .get("access_token")
+                        .or_else(|| oauth.get("accessToken"))
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|v| !v.is_empty()),
+                    expires_at,
+                }
+            },
+        )
+        .collect();
 
-    Json(KeysListResponse { keys, total, page, per_page })
+    Json(KeysListResponse {
+        keys,
+        total,
+        page,
+        per_page,
+    })
 }
 
 #[derive(Deserialize)]
@@ -188,10 +290,11 @@ pub async fn api_dedupe_keys(
          GROUP BY provider_id, key_value \
          HAVING COUNT(*) > 1 \
          ORDER BY provider_id, key_value";
-    let dup_rows: Vec<(String, String, i64, String)> = if let Some(pid) = req.provider_id.as_deref() {
-        sqlx::query_as::<_, (String, String, i64, String)>(
-            &format!("{base_query} AND provider_id = $1")
-        )
+    let dup_rows: Vec<(String, String, i64, String)> = if let Some(pid) = req.provider_id.as_deref()
+    {
+        sqlx::query_as::<_, (String, String, i64, String)>(&format!(
+            "{base_query} AND provider_id = $1"
+        ))
         .bind(pid)
         .fetch_all(&state.db)
         .await
@@ -210,14 +313,14 @@ pub async fn api_dedupe_keys(
     for (pid, kv, n, min_created) in &dup_rows {
         kept += 1; // 1 per group kept
         removed += n - 1; // n-1 deletions per group
-        // Delete everything for this (provider_id, key_value) row EXCEPT the
-        // row with the oldest created_at. This keeps behavior predictable
-        // even if rowids surprise us.
+                          // Delete everything for this (provider_id, key_value) row EXCEPT the
+                          // row with the oldest created_at. This keeps behavior predictable
+                          // even if rowids surprise us.
         let r = sqlx::query(
             "DELETE FROM api_keys \
              WHERE provider_id = $1 AND key_value = $2 \
                AND COALESCE(key_type, 'apikey') != 'oauth' \
-               AND created_at != $3"
+               AND created_at != $3",
         )
         .bind(pid)
         .bind(kv)
@@ -229,7 +332,11 @@ pub async fn api_dedupe_keys(
         let _ = r;
     }
 
-    Json(DedupeResponse { removed, kept, groups })
+    Json(DedupeResponse {
+        removed,
+        kept,
+        groups,
+    })
 }
 
 #[derive(Serialize)]
@@ -269,7 +376,7 @@ pub async fn api_keys_stats(
          FROM api_keys WHERE 1=1 \
            AND ($1 IS NULL OR provider_id = $1) \
            AND ($2 = false OR is_active = false) \
-           AND ($3 = false OR (last_error_status IS NOT NULL OR last_error_message IS NOT NULL))"
+           AND ($3 = false OR (last_error_status IS NOT NULL OR last_error_message IS NOT NULL))",
     )
     .bind(&q.provider_id)
     .bind(q.only_disabled.unwrap_or(false))
@@ -285,9 +392,14 @@ pub async fn api_keys_stats(
         total,
         active,
         disabled: total - active,
-        providers: all.into_iter().map(|(pid, c, a)| ProviderKeyCount {
-            provider_id: pid, count: c, active: a,
-        }).collect(),
+        providers: all
+            .into_iter()
+            .map(|(pid, c, a)| ProviderKeyCount {
+                provider_id: pid,
+                count: c,
+                active: a,
+            })
+            .collect(),
         duplicates,
     })
 }
@@ -320,7 +432,7 @@ pub async fn api_add_key(
     let dup: Option<String> = sqlx::query_scalar(
         "SELECT id FROM api_keys \
          WHERE provider_id = $1 AND key_value = $2 \
-           AND COALESCE(key_type, 'apikey') != 'oauth' LIMIT 1"
+           AND COALESCE(key_type, 'apikey') != 'oauth' LIMIT 1",
     )
     .bind(&req.provider_id)
     .bind(&req.key_value)
@@ -331,7 +443,10 @@ pub async fn api_add_key(
     if dup.is_some() {
         return Json(AddKeyResponse {
             success: false,
-            message: format!("Duplicate key already exists for provider '{}'", req.provider_id),
+            message: format!(
+                "Duplicate key already exists for provider '{}'",
+                req.provider_id
+            ),
         });
     }
 
@@ -356,25 +471,25 @@ pub async fn api_add_key(
             // Auto-disable all models ONLY on the first key (0 → 1 transition).
             // Subsequent keys must NOT clobber the admin's manual toggle state.
             // Each new model must be explicitly enabled via /admin/api/models/toggle.
-            let existing_key_count = crate::db::count_provider_keys(&state.db, &req.provider_id, true).await;
+            let existing_key_count =
+                crate::db::count_provider_keys(&state.db, &req.provider_id, true).await;
             if existing_key_count <= 1 {
                 let pm = state.provider_manager.read().await;
                 let models = pm.list_all_models_unfiltered().await;
                 // Use the provider's actual model-prefix (may differ from the
                 // DB row id for custom providers — e.g. `nx` vs `custom_nx`).
-                let prefix = pm.get(&req.provider_id)
+                let prefix = pm
+                    .get(&req.provider_id)
                     .and_then(|p| p.metadata().model_prefix)
                     .map(|pf| format!("{}/", pf))
                     .unwrap_or_else(|| format!("{}/", req.provider_id));
                 let _ = pm;
                 for m in models {
                     if m.id.starts_with(&prefix) {
-                        let _ = sqlx::query(
-                            "INSERT INTO disabled_models (model_id) VALUES ($1)",
-                        )
-                        .bind(&m.id)
-                        .execute(&state.db)
-                        .await;
+                        let _ = sqlx::query("INSERT INTO disabled_models (model_id) VALUES ($1)")
+                            .bind(&m.id)
+                            .execute(&state.db)
+                            .await;
                     }
                 }
             }
@@ -467,11 +582,12 @@ pub async fn api_toggle_key(
 
     // Sync in-memory KeyManager state — must reload provider to pick up
     // the new is_active for in-flight requests. Reload pulls fresh keys.
-    let provider_id: Option<String> = sqlx::query_scalar("SELECT provider_id FROM api_keys WHERE id=$1")
-        .bind(&req.key_id)
-        .fetch_optional(&state.db)
-        .await
-        .unwrap_or(None);
+    let provider_id: Option<String> =
+        sqlx::query_scalar("SELECT provider_id FROM api_keys WHERE id=$1")
+            .bind(&req.key_id)
+            .fetch_optional(&state.db)
+            .await
+            .unwrap_or(None);
 
     // Also reset DB-side consecutive_error_count when manually re-enabled.
     if req.is_active {
@@ -492,7 +608,11 @@ pub async fn api_toggle_key(
 
     Json(AddKeyResponse {
         success: true,
-        message: if req.is_active { "Key enabled".into() } else { "Key disabled".into() },
+        message: if req.is_active {
+            "Key enabled".into()
+        } else {
+            "Key disabled".into()
+        },
     })
 }
 
@@ -520,10 +640,17 @@ pub async fn api_bulk_add_keys(
     Json(req): Json<BulkAddKeysRequest>,
 ) -> Json<BulkAddKeysResponse> {
     // Guard 1: keys must be non-empty
-    let keys: Vec<&str> = req.keys.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let keys: Vec<&str> = req
+        .keys
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
     if keys.is_empty() {
         return Json(BulkAddKeysResponse {
-            added: 0, duplicates: 0, total: 0,
+            added: 0,
+            duplicates: 0,
+            total: 0,
             message: "No valid keys provided".into(),
             error: Some("keys array is empty or contains only whitespace".into()),
         });
@@ -539,15 +666,22 @@ pub async fn api_bulk_add_keys(
     match &category {
         None => {
             return Json(BulkAddKeysResponse {
-                added: 0, duplicates: 0, total: 0,
+                added: 0,
+                duplicates: 0,
+                total: 0,
                 message: format!("Provider '{}' not found", req.provider_id),
                 error: Some("unknown provider_id".into()),
             });
         }
         Some(cat) if cat != "apikey" => {
             return Json(BulkAddKeysResponse {
-                added: 0, duplicates: 0, total: 0,
-                message: format!("Provider '{}' is not apikey (category: {})", req.provider_id, cat),
+                added: 0,
+                duplicates: 0,
+                total: 0,
+                message: format!(
+                    "Provider '{}' is not apikey (category: {})",
+                    req.provider_id, cat
+                ),
                 error: Some("only apikey providers allowed".into()),
             });
         }
@@ -559,12 +693,11 @@ pub async fn api_bulk_add_keys(
     let mut duplicates = 0usize;
 
     for key_value in &keys {
-
         // Check duplicate
         let dup: Option<String> = sqlx::query_scalar(
             "SELECT id FROM api_keys \
              WHERE provider_id = $1 AND key_value = $2 \
-               AND COALESCE(key_type, 'apikey') != 'oauth' LIMIT 1"
+               AND COALESCE(key_type, 'apikey') != 'oauth' LIMIT 1",
         )
         .bind(&req.provider_id)
         .bind(*key_value)
@@ -600,23 +733,23 @@ pub async fn api_bulk_add_keys(
         let _ = pm.reload_provider(&req.provider_id).await;
 
         // Auto-disable models on first key (0 → N transition)
-        let existing_key_count = crate::db::count_provider_keys(&state.db, &req.provider_id, true).await;
+        let existing_key_count =
+            crate::db::count_provider_keys(&state.db, &req.provider_id, true).await;
         let was_zero = existing_key_count as usize <= added; // only new keys added this batch
         if was_zero {
             let models = pm.list_all_models_unfiltered().await;
-            let prefix = pm.get(&req.provider_id)
+            let prefix = pm
+                .get(&req.provider_id)
                 .and_then(|p| p.metadata().model_prefix)
                 .map(|pf| format!("{}/", pf))
                 .unwrap_or_else(|| format!("{}/", req.provider_id));
             drop(pm);
             for m in models {
                 if m.id.starts_with(&prefix) {
-                    let _ = sqlx::query(
-                        "INSERT INTO disabled_models (model_id) VALUES ($1)",
-                    )
-                    .bind(&m.id)
-                    .execute(&state.db)
-                    .await;
+                    let _ = sqlx::query("INSERT INTO disabled_models (model_id) VALUES ($1)")
+                        .bind(&m.id)
+                        .execute(&state.db)
+                        .await;
                 }
             }
         }
@@ -652,7 +785,7 @@ pub async fn api_bulk_enable_keys(
         let r = sqlx::query(
             "UPDATE api_keys SET is_active=true, consecutive_error_count=0, locked_until=NULL, \
              last_error_status=NULL, last_error_message=NULL, last_error_at=NULL, backoff_level=0 \
-             WHERE id=$1 AND is_active=false"
+             WHERE id=$1 AND is_active=false",
         )
         .bind(key_id)
         .execute(&state.db)
@@ -661,9 +794,12 @@ pub async fn api_bulk_enable_keys(
         match r {
             Ok(res) if res.rows_affected() > 0 => {
                 enabled += 1;
-                if let Ok(Some(pid)) = sqlx::query_scalar::<_, String>(
-                    "SELECT provider_id FROM api_keys WHERE id=$1"
-                ).bind(key_id).fetch_optional(&state.db).await {
+                if let Ok(Some(pid)) =
+                    sqlx::query_scalar::<_, String>("SELECT provider_id FROM api_keys WHERE id=$1")
+                        .bind(key_id)
+                        .fetch_optional(&state.db)
+                        .await
+                {
                     provider_ids.insert(pid);
                 }
             }
@@ -709,11 +845,13 @@ pub async fn api_count_keys(
         .fetch_one(&state.db)
         .await
         .unwrap_or(0);
-    let active: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_keys WHERE provider_id = $1 AND is_active = true")
-        .bind(&q.provider_id)
-        .fetch_one(&state.db)
-        .await
-        .unwrap_or(0);
+    let active: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM api_keys WHERE provider_id = $1 AND is_active = true",
+    )
+    .bind(&q.provider_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(0);
     Json(CountResponse {
         provider_id: q.provider_id,
         total,
@@ -790,25 +928,24 @@ pub async fn api_bulk_delete_keys(
     // Fetch all keys for the provider first, split by state, then delete
     // ONLY the disabled ones — active keys are never touched by bulk flow.
     if req.action == "disabled" {
-        let rows: Vec<(String, bool)> = match sqlx::query_as(
-            "SELECT id, is_active FROM api_keys WHERE provider_id = $1",
-        )
-        .bind(&req.provider_id)
-        .fetch_all(&state.db)
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                return Json(BulkDeleteResponse {
-                    deleted: 0,
-                    message: format!("Failed to fetch keys: {}", e),
-                    error: Some("db error".into()),
-                    total: None,
-                    disabled: None,
-                    kept_active: None,
-                });
-            }
-        };
+        let rows: Vec<(String, bool)> =
+            match sqlx::query_as("SELECT id, is_active FROM api_keys WHERE provider_id = $1")
+                .bind(&req.provider_id)
+                .fetch_all(&state.db)
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    return Json(BulkDeleteResponse {
+                        deleted: 0,
+                        message: format!("Failed to fetch keys: {}", e),
+                        error: Some("db error".into()),
+                        total: None,
+                        disabled: None,
+                        kept_active: None,
+                    });
+                }
+            };
         let total = rows.len();
         let disabled: Vec<String> = rows
             .iter()

@@ -17,9 +17,21 @@ pub async fn fetch_wham_usage(access_token: &str) -> (Vec<Value>, Option<String>
     let json: Value = match resp {
         Ok(r) => match r.json().await {
             Ok(v) => v,
-            Err(_) => return (vec![], None, serde_json::json!({"available_count": 0, "applicable_available_count": 0})),
+            Err(_) => {
+                return (
+                    vec![],
+                    None,
+                    serde_json::json!({"available_count": 0, "applicable_available_count": 0}),
+                )
+            }
         },
-        Err(_) => return (vec![], None, serde_json::json!({"available_count": 0, "applicable_available_count": 0})),
+        Err(_) => {
+            return (
+                vec![],
+                None,
+                serde_json::json!({"available_count": 0, "applicable_available_count": 0}),
+            )
+        }
     };
 
     let plan_type = json["plan_type"].as_str().map(String::from);
@@ -30,8 +42,11 @@ pub async fn fetch_wham_usage(access_token: &str) -> (Vec<Value>, Option<String>
     let mut limits = Vec::new();
 
     fn append_window(limits: &mut Vec<Value>, name: &str, window: &Value) {
-        let used_pct = window["used_percent"].as_f64()
-            .or_else(|| window["percent_used"].as_f64()).unwrap_or(0.0).clamp(0.0, 100.0);
+        let used_pct = window["used_percent"]
+            .as_f64()
+            .or_else(|| window["percent_used"].as_f64())
+            .unwrap_or(0.0)
+            .clamp(0.0, 100.0);
         let limit_secs = window["limit_window_seconds"].as_i64().unwrap_or(0);
         let reset_after = window["reset_after_seconds"].as_i64();
         let reset_at = window["reset_at"].as_i64();
@@ -55,7 +70,9 @@ pub async fn fetch_wham_usage(access_token: &str) -> (Vec<Value>, Option<String>
     fn append_windows(limits: &mut Vec<Value>, prefix: &str, snapshot: &Value) {
         let body = snapshot.get("rate_limit").unwrap_or(snapshot);
         let primary = body.get("primary_window").or_else(|| body.get("primary"));
-        let secondary = body.get("secondary_window").or_else(|| body.get("secondary"));
+        let secondary = body
+            .get("secondary_window")
+            .or_else(|| body.get("secondary"));
         if let Some(window) = primary {
             append_window(limits, &format!("{prefix}session"), window);
         }
@@ -68,16 +85,35 @@ pub async fn fetch_wham_usage(access_token: &str) -> (Vec<Value>, Option<String>
 
     // Codex reserve/review models use separate windows from normal GPT models.
     // Keep them as distinct rows so FE can show primary and gpt-reserve allocation.
-    let review = json.get("code_review_rate_limit")
+    let review = json
+        .get("code_review_rate_limit")
         .or_else(|| json.get("review_rate_limit"))
-        .or_else(|| json.get("rate_limits_by_limit_id").and_then(|v| {
-            v.get("code_review").or_else(|| v.get("codex_review")).or_else(|| v.get("review"))
-        }))
-        .or_else(|| json.get("additional_rate_limits").and_then(|v| v.as_array()).and_then(|items| items.iter().find(|item| {
-            let id = item.get("limit_name").or_else(|| item.get("metered_feature")).or_else(|| item.get("id"))
-                .and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
-            id == "code_review" || id == "codex_review" || id == "review" || id.contains("review")
-        })));
+        .or_else(|| {
+            json.get("rate_limits_by_limit_id").and_then(|v| {
+                v.get("code_review")
+                    .or_else(|| v.get("codex_review"))
+                    .or_else(|| v.get("review"))
+            })
+        })
+        .or_else(|| {
+            json.get("additional_rate_limits")
+                .and_then(|v| v.as_array())
+                .and_then(|items| {
+                    items.iter().find(|item| {
+                        let id = item
+                            .get("limit_name")
+                            .or_else(|| item.get("metered_feature"))
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        id == "code_review"
+                            || id == "codex_review"
+                            || id == "review"
+                            || id.contains("review")
+                    })
+                })
+        });
     if let Some(review) = review {
         append_windows(&mut limits, "gpt-reserve ", review);
     }

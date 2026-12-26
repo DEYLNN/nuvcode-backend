@@ -1,7 +1,7 @@
-use crate::error::GatewayError;
-use crate::providers::spec::MaxTokensField;
 use crate::engine::openai_compat::config::OpenAIConfig;
 use crate::engine::openai_compat::types::{ChatRequest, ChatResponse, StreamChunk};
+use crate::error::GatewayError;
+use crate::providers::spec::MaxTokensField;
 use crate::services::thinking_filter;
 use crate::types::chat::{ChatCompletionRequest, ChatCompletionResponse, Choice, Message, Usage};
 use crate::types::model::Model;
@@ -22,7 +22,10 @@ impl Mapper {
     /// True when this model's reasoning_content must be suppressed downstream
     /// (model still thinks provider-side / internally).
     fn hide_reasoning(&self, model: &str) -> bool {
-        self.config.models.iter().any(|m| m.id == model && m.hide_reasoning)
+        self.config
+            .models
+            .iter()
+            .any(|m| m.id == model && m.hide_reasoning)
     }
 
     pub fn to_provider_request(&self, gateway_req: &ChatCompletionRequest) -> ChatRequest {
@@ -41,13 +44,19 @@ impl Mapper {
         };
 
         let reasoning_effort = gateway_req.reasoning_effort.clone().filter(|_| {
-            self.config.models.iter().any(|m| m.id == model && m.reasoning)
+            self.config
+                .models
+                .iter()
+                .any(|m| m.id == model && m.reasoning)
         });
 
         ChatRequest {
             model,
             messages: gateway_req.messages.clone(),
-            temperature: quirks.force_temperature.or(gateway_req.temperature).or(quirks.default_temperature),
+            temperature: quirks
+                .force_temperature
+                .or(gateway_req.temperature)
+                .or(quirks.default_temperature),
             max_tokens,
             max_completion_tokens,
             top_p: gateway_req.top_p,
@@ -99,31 +108,34 @@ impl Mapper {
         }
     }
 
-    pub fn to_gateway_response(
-        &self,
-        provider_resp: &ChatResponse,
-    ) -> ChatCompletionResponse {
+    pub fn to_gateway_response(&self, provider_resp: &ChatResponse) -> ChatCompletionResponse {
         let choices: Vec<Choice> = provider_resp
             .choices
             .iter()
             .map(|c| {
-                let content = self.filter_thinking_for(&provider_resp.model, c.message.content.as_deref().unwrap_or(""));
+                let raw_content = c.message.content.clone().unwrap_or_default();
+                let content = self.filter_thinking_for(&provider_resp.model, &raw_content);
                 Choice {
-                index: c.index,
-                message: Message {
-                    role: c.message.role.clone(),
-                    content: if content.is_empty() { None } else { Some(content) },
-                    tool_calls: c.message.tool_calls.clone(),
-                    tool_call_id: None,
-                    name: None,
-                    reasoning_content: if self.hide_reasoning(&provider_resp.model) {
-                        None
-                    } else {
-                        c.message.reasoning_content.clone()
+                    index: c.index,
+                    message: Message {
+                        role: c.message.role.clone(),
+                        content: if content.is_empty() {
+                            None
+                        } else {
+                            Some(content.into())
+                        },
+                        tool_calls: c.message.tool_calls.clone(),
+                        tool_call_id: None,
+                        name: None,
+                        reasoning_content: if self.hide_reasoning(&provider_resp.model) {
+                            None
+                        } else {
+                            c.message.reasoning_content.clone()
+                        },
                     },
-                },
-                finish_reason: c.finish_reason.clone(),
-            }})
+                    finish_reason: c.finish_reason.clone(),
+                }
+            })
             .collect();
 
         let usage = provider_resp.usage.clone().map(|u| Usage {
@@ -146,23 +158,23 @@ impl Mapper {
         if line.is_empty() {
             return Err(GatewayError::ProviderError("Empty SSE line".into()));
         }
-        let data = line
-            .strip_prefix("data: ")
-            .ok_or_else(|| GatewayError::ProviderError("SSE line missing 'data: ' prefix".into()))?;
+        let data = line.strip_prefix("data: ").ok_or_else(|| {
+            GatewayError::ProviderError("SSE line missing 'data: ' prefix".into())
+        })?;
 
         if data == "[DONE]" {
             return Err(GatewayError::ProviderError("Stream done".into()));
         }
 
         serde_json::from_str::<StreamChunk>(data).map_err(|e| {
-            GatewayError::ProviderError(format!("Failed to parse SSE chunk: {} - data: {}", e, data))
+            GatewayError::ProviderError(format!(
+                "Failed to parse SSE chunk: {} - data: {}",
+                e, data
+            ))
         })
     }
 
-    pub fn to_gateway_chunk(
-        &self,
-        chunk: &StreamChunk,
-    ) -> crate::types::chat::ChatCompletionChunk {
+    pub fn to_gateway_chunk(&self, chunk: &StreamChunk) -> crate::types::chat::ChatCompletionChunk {
         let delta = chunk
             .choices
             .first()
@@ -177,19 +189,22 @@ impl Mapper {
         crate::types::chat::ChatCompletionChunk {
             id: chunk.id.clone().unwrap_or_default(),
             object: "chat.completion.chunk".into(),
-            created: chunk.created.unwrap_or_else(|| std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()),
+            created: chunk.created.unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+            }),
             model: chunk.model.clone().unwrap_or_default(),
             choices: vec![crate::types::chat::ChunkChoice {
                 index: chunk.choices.first().map(|c| c.index).unwrap_or(0),
                 delta: crate::types::chat::Delta {
                     role: delta.role,
-                    content: delta.content.map(|c| self.filter_thinking_for(chunk.model.as_deref().unwrap_or(""), &c)),
-                    reasoning_content: if self.hide_reasoning(
-                        chunk.model.as_deref().unwrap_or("")
-                    ) {
+                    content: delta.content.map(|c| {
+                        self.filter_thinking_for(chunk.model.as_deref().unwrap_or(""), &c)
+                    }),
+                    reasoning_content: if self.hide_reasoning(chunk.model.as_deref().unwrap_or(""))
+                    {
                         None
                     } else {
                         delta.reasoning_content

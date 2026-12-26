@@ -1,10 +1,13 @@
 use async_trait::async_trait;
+use futures::StreamExt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use sqlx::PgPool;
 
 use crate::db::models::ApiKey;
 use crate::error::GatewayError;
+use crate::providers::concurrency::{ConcurrencyGuard, ConcurrencyTracker};
 use crate::providers::key_manager::KeyManager;
 use crate::providers::result::{ChatResult, ChatStreamResult, FailedKeyAttempt};
 use crate::providers::traits::Provider;
@@ -27,6 +30,7 @@ pub struct BrnaProvider {
     keys: KeyManager,
     client: BrnaClient,
     mapper: BrnaMapper,
+    concurrency: ConcurrencyTracker,
 }
 
 impl BrnaProvider {
@@ -50,9 +54,57 @@ impl BrnaProvider {
         };
         Self {
             metadata,
-            keys: KeyManager::new_with_pool(keys, constants::PROVIDER_ID, Some((*db).clone())),
+            keys: KeyManager::new_with_pool(keys, constants::PROVIDER_ID, Some((*db).clone()))
+                .with_rpm(constants::brna_rpm()),
             client: BrnaClient::new(),
             mapper: BrnaMapper,
+            concurrency: ConcurrencyTracker::new(constants::brna_concurrency()),
+        }
+    }
+
+    fn busy_wait(&self) -> Duration {
+        Duration::from_secs(constants::brna_busy_wait_secs())
+    }
+
+    /// Select one key that has both a free RPM slot and concurrency slot.
+    /// Hold the guard until the full request/stream lifetime has completed.
+    async fn acquire_key(
+        &self,
+        excluded: &[String],
+    ) -> Result<(ApiKey, ConcurrencyGuard), GatewayError> {
+        let deadline = std::time::Instant::now() + self.busy_wait();
+        let unlimited = self.concurrency.is_unlimited();
+        let mut warned = false;
+
+        loop {
+            for key_id in self.keys.available_key_ids(excluded) {
+                let Some(guard) = self.concurrency.try_acquire(&key_id) else {
+                    continue;
+                };
+                match self.keys.commit_pick(&key_id) {
+                    Ok(key) => return Ok((key, guard)),
+                    Err(_) => drop(guard),
+                }
+            }
+
+            if std::time::Instant::now() >= deadline {
+                return Err(if unlimited {
+                    GatewayError::AllKeysRateLimited(constants::PROVIDER_ID.to_string())
+                } else {
+                    GatewayError::AllKeysBusy(constants::PROVIDER_ID.to_string())
+                });
+            }
+
+            if !warned {
+                warned = true;
+                tracing::info!(
+                    "BRNA: pool saturated (inflight={}, cap/key={}), queuing up to {}s",
+                    self.concurrency.total_inflight(),
+                    self.concurrency.limit(),
+                    self.busy_wait().as_secs()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -84,12 +136,23 @@ impl Provider for BrnaProvider {
         let mut excluded: Vec<String> = Vec::new();
         let mut last_error: Option<String> = None;
         let mut last_status: Option<u16> = None;
-        let total = self.keys.total_count();
         let mut last_attempted_key_id: Option<String> = None;
+        let total = self.keys.total_count();
+        if total == 0 {
+            return Err(GatewayError::NoAvailableKeys(
+                "No Baruna Dev keys configured".into(),
+            ));
+        }
         for _ in 0..total {
-            let key = match self.keys.next_excluding(None, &excluded) {
+            let (key, _concurrency_guard) = match self.acquire_key(&excluded).await {
                 Ok(key) => key,
-                Err(_) => break,
+                Err(error) => {
+                    if last_attempted_key_id.is_none() {
+                        return Err(error);
+                    }
+                    last_error = Some(error.to_string());
+                    break;
+                }
             };
             let key_id = key.id.clone();
             last_attempted_key_id = Some(key_id.clone());
@@ -106,7 +169,11 @@ impl Provider for BrnaProvider {
                     continue;
                 }
             };
-            match self.client.send_collect(body.clone(), &cred, request.devora_debug_id.as_deref()).await {
+            match self
+                .client
+                .send_collect(body.clone(), &cred, request.devora_debug_id.as_deref())
+                .await
+            {
                 Ok(response) => {
                     self.keys.mark_success(&key_id);
                     return Ok(ChatResult {
@@ -159,9 +226,15 @@ impl Provider for BrnaProvider {
             ));
         }
         for _ in 0..total {
-            let key = match self.keys.next_excluding(None, &excluded) {
+            let (key, concurrency_guard) = match self.acquire_key(&excluded).await {
                 Ok(key) => key,
-                Err(_) => break,
+                Err(error) => {
+                    if last_attempted_key_id.is_none() {
+                        return Err(error);
+                    }
+                    last_error = Some(error.to_string());
+                    break;
+                }
             };
             let key_id = key.id.clone();
             last_attempted_key_id = Some(key_id.clone());
@@ -178,11 +251,19 @@ impl Provider for BrnaProvider {
                     continue;
                 }
             };
-            match self.client.send_stream(body.clone(), &cred, request.devora_debug_id.clone()).await {
+            match self
+                .client
+                .send_stream(body.clone(), &cred, request.devora_debug_id.clone())
+                .await
+            {
                 Ok(stream) => {
                     self.keys.mark_success(&key_id);
+                    let stream = stream.map(move |item| {
+                        let _hold = &concurrency_guard;
+                        item
+                    });
                     return Ok(ChatStreamResult {
-                        stream,
+                        stream: Box::pin(stream),
                         used_key_id: Some(key_id),
                         failed_keys: failed,
                         last_attempted_key_id,
@@ -234,6 +315,21 @@ impl Provider for BrnaProvider {
 #[cfg(test)]
 mod tests {
     use super::should_lock_error;
+
+    #[test]
+    fn local_gate_defaults_match_brna_limits() {
+        // Defaults are asserted through the pure parser: the live process reads
+        // `NUV_BRNA_RPM` from the environment, so asserting `brna_rpm()` directly
+        // would fail whenever the deployment overrides the default.
+        assert_eq!(super::constants::parse_rpm(None), 45);
+        assert_eq!(super::constants::parse_rpm(Some("50")), 50);
+        assert_eq!(super::constants::parse_rpm(Some(" 0 ")), 0);
+        assert_eq!(super::constants::parse_rpm(Some("not-a-number")), 45);
+        assert_eq!(super::constants::parse_concurrency(None), 3);
+        assert_eq!(super::constants::parse_concurrency(Some("5")), 5);
+        assert_eq!(super::constants::parse_concurrency(Some(" 0 ")), 0);
+        assert_eq!(super::constants::parse_concurrency(Some("abc")), 3);
+    }
 
     #[test]
     fn forbidden_403_does_not_lock() {

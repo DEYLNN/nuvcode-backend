@@ -9,8 +9,8 @@ use crate::engine::anthropic_compat::auth::ApiKeyAuth;
 use crate::engine::anthropic_compat::client::Client;
 use crate::engine::anthropic_compat::config::AnthropicConfig;
 use crate::engine::anthropic_compat::mapper::{Mapper, StreamState};
-use crate::error::GatewayError;
 use crate::engine::helpers::lock_key_on_error;
+use crate::error::GatewayError;
 use crate::providers::key_manager::KeyManager;
 use crate::providers::result::{ChatResult, ChatStreamResult};
 use crate::providers::traits::Provider;
@@ -39,7 +39,11 @@ impl AnthropicCompatibleProvider {
             name: config.provider_id.to_string(),
             display_name: config.provider_name.to_string(),
             version: format!("{}/v1/messages", config.base_url),
-            capabilities: vec!["chat".to_string(), "models".to_string(), "streaming".to_string()],
+            capabilities: vec![
+                "chat".to_string(),
+                "models".to_string(),
+                "streaming".to_string(),
+            ],
             icon_path: format!("/public/providers/{}.png", config.provider_id),
             category: config.category.to_string(),
             icon_name: config.icon_name.to_string(),
@@ -129,7 +133,8 @@ impl Provider for AnthropicCompatibleProvider {
                     last_status = Some(st);
                     if c.retryable {
                         failed.push(crate::providers::result::FailedKeyAttempt {
-                            key_id: key_id.clone(), error: e,
+                            key_id: key_id.clone(),
+                            error: e,
                         });
                         excluded.push(key_id);
                         continue;
@@ -173,7 +178,10 @@ impl Provider for AnthropicCompatibleProvider {
                     excluded.push(key_id.clone());
                     last_error = Some(msg.clone());
                     last_status = Some(400);
-                    failed.push(crate::providers::result::FailedKeyAttempt { key_id: key_id.clone(), error: crate::error::GatewayError::ProviderError(msg) });
+                    failed.push(crate::providers::result::FailedKeyAttempt {
+                        key_id: key_id.clone(),
+                        error: crate::error::GatewayError::ProviderError(msg),
+                    });
                     continue;
                 }
             };
@@ -259,7 +267,10 @@ impl Provider for AnthropicCompatibleProvider {
                     last_status = Some(st);
                     excluded.push(key_id.clone());
                     if c.retryable {
-                        failed.push(crate::providers::result::FailedKeyAttempt { key_id: key_id.clone(), error: e });
+                        failed.push(crate::providers::result::FailedKeyAttempt {
+                            key_id: key_id.clone(),
+                            error: e,
+                        });
                         continue;
                     }
                     return Err(e);
@@ -303,14 +314,23 @@ impl Provider for AnthropicCompatibleProvider {
 
     async fn authenticate(&self) -> Result<(), GatewayError> {
         if self.keys.total_count() == 0 {
-            return Err(GatewayError::ProviderError(format!("No API keys configured for {}", self.config.provider_name)));
+            return Err(GatewayError::ProviderError(format!(
+                "No API keys configured for {}",
+                self.config.provider_name
+            )));
         }
         let key = self.keys.next()?;
         let auth = self.build_auth(&key)?;
         self.client.validate_auth(&auth).await
     }
 
-    fn locked_keys(&self) -> Vec<(String, u64, String)> { self.keys.locked_keys() }
-    fn total_keys(&self) -> usize { self.keys.total_count() }
-    fn active_keys(&self) -> usize { self.keys.active_count() }
+    fn locked_keys(&self) -> Vec<(String, u64, String)> {
+        self.keys.locked_keys()
+    }
+    fn total_keys(&self) -> usize {
+        self.keys.total_count()
+    }
+    fn active_keys(&self) -> usize {
+        self.keys.active_count()
+    }
 }

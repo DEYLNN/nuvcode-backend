@@ -33,7 +33,10 @@ pub async fn start() -> Result<Value, String> {
         return Err(format!("GrokBuild device-code HTTP {status}: {body}"));
     }
 
-    let data: Value = resp.json().await.map_err(|e| format!("GrokBuild parse: {e}"))?;
+    let data: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("GrokBuild parse: {e}"))?;
 
     Ok(json!({
         "device_code": data["device_code"],
@@ -73,8 +76,12 @@ pub async fn poll(device_code: &str) -> Result<Value, String> {
         return Err(format!("GrokBuild poll HTTP {status}: {text}"));
     }
 
-    let data: Value = serde_json::from_str(&text)
-        .map_err(|e| format!("GrokBuild poll parse: {e} — body: {}", &text[..text.len().min(200)]))?;
+    let data: Value = serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "GrokBuild poll parse: {e} — body: {}",
+            &text[..text.len().min(200)]
+        )
+    })?;
 
     Ok(data)
 }
@@ -107,8 +114,12 @@ pub async fn refresh(refresh_token: &str) -> Result<Value, String> {
         return Err(format!("GrokBuild refresh HTTP {status}: {text}"));
     }
 
-    let data: Value = serde_json::from_str(&text)
-        .map_err(|e| format!("GrokBuild refresh parse: {e} — body: {}", &text[..text.len().min(200)]))?;
+    let data: Value = serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "GrokBuild refresh parse: {e} — body: {}",
+            &text[..text.len().min(200)]
+        )
+    })?;
 
     Ok(data)
 }
@@ -116,15 +127,23 @@ pub async fn refresh(refresh_token: &str) -> Result<Value, String> {
 /// Persist token bundle to api_keys as JSON (same pattern as KC).
 /// Stashes access_token, refresh_token, expires_at, email.
 pub async fn save_token(state: &Arc<AppState>, data: &Value) -> Result<(), String> {
-    let kid = format!("key_{}", uuid::Uuid::new_v4().to_string().split('-').next().unwrap());
+    let kid = format!(
+        "key_{}",
+        uuid::Uuid::new_v4().to_string().split('-').next().unwrap()
+    );
     let now = chrono::Utc::now().to_rfc3339();
     let access_token = data["access_token"].as_str().unwrap_or_default();
     let refresh_token = data["refresh_token"].as_str();
-    let expires_at = data["expires_in"].as_i64().map(|secs| {
-        chrono::Utc::now().timestamp() + secs
-    });
+    let expires_at = data["expires_in"]
+        .as_i64()
+        .map(|secs| chrono::Utc::now().timestamp() + secs);
     let email = data["email"].as_str();
-    let short = uuid::Uuid::new_v4().to_string().split('-').next().unwrap().to_string();
+    let short = uuid::Uuid::new_v4()
+        .to_string()
+        .split('-')
+        .next()
+        .unwrap()
+        .to_string();
     let label = email
         .map(|e| format!("gb-{}", e))
         .unwrap_or_else(|| format!("gb-{}", &short[..6]));
@@ -155,6 +174,11 @@ pub async fn save_token(state: &Arc<AppState>, data: &Value) -> Result<(), Strin
     .await
     .map_err(|e| format!("GrokBuild DB: {e}"))?;
 
-    let _ = state.provider_manager.write().await.reload_provider("gb").await;
+    let _ = state
+        .provider_manager
+        .write()
+        .await
+        .reload_provider("gb")
+        .await;
     Ok(())
 }

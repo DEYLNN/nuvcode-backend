@@ -16,19 +16,18 @@ pub struct ModelDef {
 }
 
 pub const MODELS: &[ModelDef] = &[
-    // DeepSeek V4 / V4.1 family (all 1M ctx, upstream 2026-12-16)
-    ModelDef { id: "DeepSeek-V4-Flash-0731", context_length: 1048576 },
-    ModelDef { id: "DeepSeek-V4-Flash-0731-UNCENSORED", context_length: 1048576 },
-    ModelDef { id: "DeepSeek-V4.1-Flash", context_length: 1048576 },
-    ModelDef { id: "DeepSeek-V4.1-Flash-1017-UNCENSORED", context_length: 1048576 },
-    ModelDef { id: "DeepSeek-v4.1-flash-1214", context_length: 1048576 },
-    // GLM 5.3 Flash (1M ctx)
-    ModelDef { id: "GLM-5.3-Flash", context_length: 1000000 },
-    ModelDef { id: "GLM-5.3-Flash-UNCENSORED", context_length: 1000000 },
-    // Quality 1M models already seeded
-    ModelDef { id: "Claude-Haiku-5.5", context_length: 1000000 },
-    ModelDef { id: "ernie-5.5-flash-preview", context_length: 1024000 },
-    ModelDef { id: "ernie-5.5-flash-preview-UNCENSORED", context_length: 1024000 },
+    ModelDef {
+        id: "DeepSeek-V4-Flash-0731-UNCENSORED",
+        context_length: 1048576,
+    },
+    ModelDef {
+        id: "DeepSeek-V4.1-Flash-1017-UNCENSORED",
+        context_length: 1048576,
+    },
+    ModelDef {
+        id: "DeepSeek-v4.1-flash-1214",
+        context_length: 1048576,
+    },
 ];
 
 pub fn provider_spec() -> crate::providers::spec::ProviderSpec {

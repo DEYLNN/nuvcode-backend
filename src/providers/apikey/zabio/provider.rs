@@ -101,7 +101,10 @@ impl ZbProvider {
     /// Fix: split parallel tool_calls into sequential pairs
     /// (assistant→tool→assistant→tool) and inject dummy responses for
     /// any orphaned tool_call_id.
-    fn repair_tool_messages(&self, messages: &[crate::types::chat::Message]) -> Vec<crate::types::chat::Message> {
+    fn repair_tool_messages(
+        &self,
+        messages: &[crate::types::chat::Message],
+    ) -> Vec<crate::types::chat::Message> {
         use std::collections::HashSet;
 
         // Collect all tool_call_ids that have a tool response anywhere
@@ -140,7 +143,9 @@ impl ZbProvider {
                                 );
                                 repaired.push(crate::types::chat::Message {
                                     role: "tool".to_string(),
-                                    content: Some("{\"error\":\"no_tool_result\"}".to_string()),
+                                    content: Some(
+                                        "{\"error\":\"no_tool_result\"}".to_string().into(),
+                                    ),
                                     reasoning_content: None,
                                     tool_calls: None,
                                     tool_call_id: Some(tc.id.clone()),
@@ -174,7 +179,9 @@ impl ZbProvider {
                                 );
                                 repaired.push(crate::types::chat::Message {
                                     role: "tool".to_string(),
-                                    content: Some("{\"error\":\"no_tool_result\"}".to_string()),
+                                    content: Some(
+                                        "{\"error\":\"no_tool_result\"}".to_string().into(),
+                                    ),
                                     reasoning_content: None,
                                     tool_calls: None,
                                     tool_call_id: Some(tc.id.clone()),
@@ -195,7 +202,10 @@ impl ZbProvider {
                 let was_split = messages.iter().any(|msg| {
                     msg.role == "assistant"
                         && msg.tool_calls.as_ref().map_or(false, |tcs| {
-                            tcs.len() > 1 && tcs.iter().any(|tc| tc.id == m.tool_call_id.as_deref().unwrap_or(""))
+                            tcs.len() > 1
+                                && tcs
+                                    .iter()
+                                    .any(|tc| tc.id == m.tool_call_id.as_deref().unwrap_or(""))
                         })
                 });
                 if !was_split {

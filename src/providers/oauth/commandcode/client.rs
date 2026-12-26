@@ -1,7 +1,7 @@
 use crate::error::GatewayError;
 use crate::types::chat::{
-    ChatCompletionChunk, ChatCompletionResponse, ChunkChoice, ChunkToolCall,
-    ChunkToolCallFunction, Delta, Message, ToolCall, ToolCallFunction, Usage,
+    ChatCompletionChunk, ChatCompletionResponse, ChunkChoice, ChunkToolCall, ChunkToolCallFunction,
+    Delta, Message, ToolCall, ToolCallFunction, Usage,
 };
 use futures::stream::{BoxStream, StreamExt};
 use serde_json::{json, Value};
@@ -13,8 +13,7 @@ use super::constants;
 use super::mapper::CcMapper;
 
 /// Path to the Python transport script.
-const TRANSPORT_SCRIPT: &str =
-    "src/providers/oauth/commandcode/transport.py";
+const TRANSPORT_SCRIPT: &str = "src/providers/oauth/commandcode/transport.py";
 
 pub struct CcClient {
     first_chunk_timeout: std::time::Duration,
@@ -32,10 +31,7 @@ impl CcClient {
     }
 
     /// Build the JSON payload for the Python transport script.
-    fn build_transport_input(
-        body: &Value,
-        cred: &CcOAuthCredential,
-    ) -> Value {
+    fn build_transport_input(body: &Value, cred: &CcOAuthCredential) -> Value {
         let session_id = CcMapper::session_id(body);
         let session_id = if session_id.is_empty() {
             uuid::Uuid::new_v4().to_string()
@@ -143,7 +139,11 @@ impl CcClient {
                 index: 0,
                 message: Message {
                     role: "assistant".to_string(),
-                    content: if out.is_empty() { None } else { Some(out) },
+                    content: if out.is_empty() {
+                        None
+                    } else {
+                        Some(out.into())
+                    },
                     reasoning_content,
                     tool_calls: tool_calls_opt,
                     tool_call_id: None,
@@ -162,8 +162,7 @@ impl CcClient {
         &self,
         body: Value,
         cred: &CcOAuthCredential,
-    ) -> Result<BoxStream<'static, Result<ChatCompletionChunk, GatewayError>>, GatewayError>
-    {
+    ) -> Result<BoxStream<'static, Result<ChatCompletionChunk, GatewayError>>, GatewayError> {
         if cred.access_token.is_empty() {
             return Err(GatewayError::ProviderError(
                 "CommandCode: access_token missing".into(),
@@ -186,15 +185,21 @@ impl CcClient {
 
         // Write input to stdin
         if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(input_str.as_bytes()).await
+            stdin
+                .write_all(input_str.as_bytes())
+                .await
                 .map_err(|e| GatewayError::ProviderError(format!("CommandCode stdin: {e}")))?;
             // stdin dropped here → closes pipe
         }
 
         // Take stdout and stderr
-        let mut stdout = child.stdout.take()
+        let mut stdout = child
+            .stdout
+            .take()
             .ok_or_else(|| GatewayError::ProviderError("CommandCode: no stdout".into()))?;
-        let mut stderr = child.stderr.take()
+        let mut stderr = child
+            .stderr
+            .take()
             .ok_or_else(|| GatewayError::ProviderError("CommandCode: no stderr".into()))?;
 
         // Read first bytes with timeout to detect immediate errors
@@ -202,9 +207,12 @@ impl CcClient {
         let first_read = tokio::time::timeout(
             std::time::Duration::from_secs(constants::DEFAULT_TIMEOUT_SECS),
             stdout.read(&mut first_buf),
-        ).await
-            .map_err(|_| GatewayError::ProviderError("CommandCode: timeout waiting for first byte".into()))?
-            .map_err(|e| GatewayError::ProviderError(format!("CommandCode read: {e}")))?;
+        )
+        .await
+        .map_err(|_| {
+            GatewayError::ProviderError("CommandCode: timeout waiting for first byte".into())
+        })?
+        .map_err(|e| GatewayError::ProviderError(format!("CommandCode read: {e}")))?;
 
         if first_read == 0 {
             // No stdout output — check stderr for error
@@ -215,8 +223,14 @@ impl CcClient {
             } else {
                 // Try parse JSON error
                 if let Ok(err_data) = serde_json::from_str::<Value>(&err_buf) {
-                    let status = err_data.get("status").and_then(|s| s.as_u64()).unwrap_or(502) as u16;
-                    let msg = err_data.get("error").and_then(|e| e.as_str()).unwrap_or("Unknown error");
+                    let status = err_data
+                        .get("status")
+                        .and_then(|s| s.as_u64())
+                        .unwrap_or(502) as u16;
+                    let msg = err_data
+                        .get("error")
+                        .and_then(|e| e.as_str())
+                        .unwrap_or("Unknown error");
                     return Err(GatewayError::ProviderHttpError {
                         status,
                         body: msg.to_string(),

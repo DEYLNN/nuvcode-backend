@@ -16,6 +16,32 @@ use super::constants;
 /// - Wrapped in a top-level envelope with config/params
 pub struct CcMapper;
 
+/// Convert message content into Command Code's content-block array.
+///
+/// Text payloads always become `{"type":"text","text":...}` blocks. Every other
+/// part kind (`image_url`, `input_audio`, …) is cloned through unchanged so the
+/// caller's image payload reaches the upstream model verbatim — the gateway does
+/// not gate images per model, it forwards them and lets the model respond.
+fn cc_content_parts(content: &crate::types::chat::MessageContent) -> Vec<Value> {
+    use crate::types::chat::MessageContent;
+    match content {
+        MessageContent::Text(s) => vec![json!({ "type": "text", "text": s })],
+        MessageContent::Parts(parts) => parts
+            .iter()
+            .map(|part| {
+                if part.kind() == "text" {
+                    json!({
+                        "type": "text",
+                        "text": part.text().unwrap_or_default(),
+                    })
+                } else {
+                    part.0.clone()
+                }
+            })
+            .collect(),
+    }
+}
+
 impl CcMapper {
     pub fn to_chat_request(&self, request: ChatCompletionRequest) -> Value {
         let model_id = request.model.trim_start_matches("cc/");
@@ -41,7 +67,11 @@ impl CcMapper {
             let role = msg.role.as_str();
 
             if role == "system" || role == "developer" {
-                let content = msg.content.clone().unwrap_or_default();
+                let content = msg
+                    .content
+                    .as_ref()
+                    .map(|c| c.text_lossy())
+                    .unwrap_or_default();
                 if !content.is_empty() {
                     system_parts.push(content);
                 }
@@ -55,10 +85,12 @@ impl CcMapper {
                 });
 
                 if let Some(content) = &msg.content {
+                    // Text payloads are filtered into `{"type":"text"}` blocks;
+                    // other part kinds (image_url) are forwarded verbatim so an
+                    // image the caller sent reaches the upstream model instead of
+                    // being silently reduced to its text parts.
                     if !content.is_empty() {
-                        msg_obj["content"] = json!([
-                            { "type": "text", "text": content }
-                        ]);
+                        msg_obj["content"] = json!(cc_content_parts(content));
                     }
                 }
 
@@ -67,8 +99,8 @@ impl CcMapper {
                         .iter()
                         .map(|tc| {
                             // arguments is a JSON string → parse to object for wire format
-                            let input: Value = serde_json::from_str(&tc.function.arguments)
-                                .unwrap_or(json!({}));
+                            let input: Value =
+                                serde_json::from_str(&tc.function.arguments).unwrap_or(json!({}));
                             json!({
                                 "type": "tool-call",
                                 "toolCallId": tc.id,
@@ -79,7 +111,8 @@ impl CcMapper {
                         .collect();
                     if !tc_parts.is_empty() {
                         // Assistant tool_calls become content parts in CC format
-                        let mut content = msg_obj["content"].as_array().cloned().unwrap_or_default();
+                        let mut content =
+                            msg_obj["content"].as_array().cloned().unwrap_or_default();
                         content.extend(tc_parts);
                         msg_obj["content"] = Value::Array(content);
                     }
@@ -92,7 +125,11 @@ impl CcMapper {
             if role == "tool" {
                 // Tool result message — convert to CC tool-result format
                 let tool_call_id = msg.tool_call_id.clone().unwrap_or_default();
-                let content = msg.content.clone().unwrap_or_default();
+                let content = msg
+                    .content
+                    .as_ref()
+                    .map(|c| c.text_lossy())
+                    .unwrap_or_default();
                 let tool_name = msg.name.clone().unwrap_or_default();
 
                 messages.push(json!({
@@ -111,10 +148,18 @@ impl CcMapper {
             }
 
             // user (default)
-            let content = msg.content.clone().unwrap_or_default();
+            // Text parts become `{"type":"text"}` blocks. Any other part kind
+            // (image_url / input_audio) is forwarded verbatim: the gateway does
+            // not decide which upstream models accept images — it passes them
+            // through and lets the model answer (or reject) them. Dropping them
+            // here would silently lose the caller's image.
+            let content_parts = match &msg.content {
+                Some(content) => cc_content_parts(content),
+                None => vec![json!({ "type": "text", "text": "" })],
+            };
             messages.push(json!({
                 "role": role,
-                "content": [{ "type": "text", "text": content }],
+                "content": content_parts,
             }));
         }
 
@@ -195,5 +240,87 @@ impl CcMapper {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string()
+    }
+}
+
+#[cfg(test)]
+mod vision_passthrough_tests {
+    use super::*;
+    use crate::types::chat::ChatCompletionRequest;
+
+    fn req(user_content: serde_json::Value) -> ChatCompletionRequest {
+        serde_json::from_value(json!({
+            "model": "cc/deepseek-v4.1-flash",
+            "messages": [
+                {"role": "system", "content": "be terse"},
+                {"role": "user", "content": user_content}
+            ]
+        }))
+        .unwrap()
+    }
+
+    fn user_parts(body: &Value) -> &Vec<Value> {
+        body["params"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "user")
+            .unwrap()["content"]
+            .as_array()
+            .unwrap()
+    }
+
+    #[test]
+    fn user_image_part_is_forwarded_verbatim() {
+        let body = CcMapper.to_chat_request(req(json!([
+            {"type": "text", "text": "what colour?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA", "detail": "auto"}}
+        ])));
+        assert_eq!(
+            user_parts(&body),
+            &vec![
+                json!({"type": "text", "text": "what colour?"}),
+                json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA", "detail": "auto"}}),
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_string_user_content_becomes_single_text_block() {
+        let body = CcMapper.to_chat_request(req(json!("hello")));
+        assert_eq!(
+            user_parts(&body),
+            &vec![json!({"type": "text", "text": "hello"})]
+        );
+    }
+
+    #[test]
+    fn assistant_image_part_is_not_dropped() {
+        // An assistant turn carrying an image must survive mapping too.
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "cc/deepseek-v4.1-flash",
+            "messages": [
+                {"role": "user", "content": "look"},
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "the red one"},
+                    {"type": "image_url", "image_url": {"url": "https://x/y.png"}}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let body = CcMapper.to_chat_request(request);
+        let assistant = body["params"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .unwrap();
+        assert_eq!(
+            assistant["content"],
+            json!([
+                {"type": "text", "text": "the red one"},
+                {"type": "image_url", "image_url": {"url": "https://x/y.png"}}
+            ])
+        );
     }
 }

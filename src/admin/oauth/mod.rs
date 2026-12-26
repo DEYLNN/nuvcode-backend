@@ -1,13 +1,13 @@
-use std::sync::Arc;
+use crate::state::AppState;
 use axum::routing::{get, post};
 use axum::Router;
-use crate::state::AppState;
+use std::sync::Arc;
 
+mod cbai;
+mod cc;
+mod cx;
 mod gb;
 mod kc;
-mod cbai;
-mod cx;
-mod cc;
 
 pub fn routes(state: Arc<AppState>) -> Router {
     Router::new()

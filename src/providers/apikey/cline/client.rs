@@ -1,6 +1,9 @@
 use crate::error::GatewayError;
 use crate::services::thinking_filter;
-use crate::types::chat::{ChatCompletionChunk, Delta, ChunkChoice, Choice, ChatCompletionResponse, Message, ToolCall, Usage};
+use crate::types::chat::{
+    ChatCompletionChunk, ChatCompletionResponse, Choice, ChunkChoice, Delta, Message, ToolCall,
+    Usage,
+};
 
 use futures::stream::{BoxStream, StreamExt};
 use reqwest::Client;
@@ -19,24 +22,37 @@ impl ClClient {
     pub fn new() -> Self {
         Self {
             http: Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(constants::DEFAULT_TIMEOUT_SECS))
+                .connect_timeout(std::time::Duration::from_secs(
+                    constants::DEFAULT_TIMEOUT_SECS,
+                ))
                 .build()
                 .expect("Failed to build HTTP client"),
-            first_chunk_timeout: std::time::Duration::from_secs(constants::STREAM_FIRST_CHUNK_TIMEOUT_SECS),
+            first_chunk_timeout: std::time::Duration::from_secs(
+                constants::STREAM_FIRST_CHUNK_TIMEOUT_SECS,
+            ),
             stall_timeout: std::time::Duration::from_secs(constants::STREAM_STALL_TIMEOUT_SECS),
         }
     }
 
-    fn headers(&self, builder: reqwest::RequestBuilder, cred: &ClCredential) -> reqwest::RequestBuilder {
+    fn headers(
+        &self,
+        builder: reqwest::RequestBuilder,
+        cred: &ClCredential,
+    ) -> reqwest::RequestBuilder {
         builder
             .header("Authorization", format!("Bearer {}", cred.api_key))
             .header("Content-Type", "application/json")
             .header("User-Agent", constants::USER_AGENT)
     }
 
-    pub async fn send_collect(&self, body: Value, cred: &ClCredential) -> Result<ChatCompletionResponse, GatewayError> {
+    pub async fn send_collect(
+        &self,
+        body: Value,
+        cred: &ClCredential,
+    ) -> Result<ChatCompletionResponse, GatewayError> {
         let url = format!("{}/v1/chat/completions", constants::BASE_URL);
-        let response = self.headers(self.http.post(&url), cred)
+        let response = self
+            .headers(self.http.post(&url), cred)
             .json(&body)
             .send()
             .await
@@ -45,27 +61,44 @@ impl ClClient {
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let text = response.text().await.unwrap_or_default();
-            return Err(GatewayError::ProviderHttpError { status, body: text, provider: "cl".into(), key_id: None });
+            return Err(GatewayError::ProviderHttpError {
+                status,
+                body: text,
+                provider: "cl".into(),
+                key_id: None,
+            });
         }
 
-        let json: Value = response.json().await
+        let json: Value = response
+            .json()
+            .await
             .map_err(|e| GatewayError::ProviderError(format!("Cl parse: {}", e)))?;
 
         // Cline wraps response in {"data":{"choices":...}}
-        let body_obj = if let Some(data) = json.get("data") { data } else { &json };
+        let body_obj = if let Some(data) = json.get("data") {
+            data
+        } else {
+            &json
+        };
 
-        let id = body_obj.get("id")
+        let id = body_obj
+            .get("id")
             .and_then(|v| v.as_str())
             .unwrap_or("cl-unknown")
             .to_string();
 
-        let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("cl").to_string();
+        let model = body
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("cl")
+            .to_string();
         let tags = constants::thinking_tags_for(&model);
 
         let reasoning_content = if model.contains(constants::HIDE_REASONING_MODEL) {
             None
         } else {
-            body_obj.get("choices")
+            body_obj
+                .get("choices")
                 .and_then(|c| c.as_array())
                 .and_then(|arr| arr.first())
                 .and_then(|c| c.get("message"))
@@ -74,14 +107,16 @@ impl ClClient {
                 .map(|s| s.to_string())
         };
 
-        let tool_calls = body_obj.get("choices")
+        let tool_calls = body_obj
+            .get("choices")
             .and_then(|c| c.as_array())
             .and_then(|arr| arr.first())
             .and_then(|c| c.get("message"))
             .and_then(|m| m.get("tool_calls"))
             .and_then(|v| serde_json::from_value::<Vec<ToolCall>>(v.clone()).ok());
 
-        let finish = body_obj.get("choices")
+        let finish = body_obj
+            .get("choices")
             .and_then(|c| c.as_array())
             .and_then(|arr| arr.first())
             .and_then(|c| c.get("finish_reason"))
@@ -92,12 +127,16 @@ impl ClClient {
         let usage = body_obj.get("usage");
         let usage_struct = usage.map(|u| Usage {
             prompt_tokens: u.get("prompt_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
-            completion_tokens: u.get("completion_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
+            completion_tokens: u
+                .get("completion_tokens")
+                .and_then(|n| n.as_u64())
+                .unwrap_or(0) as u32,
             total_tokens: u.get("total_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
         });
 
         // Strip leaked agent thinking/tool-call tags from content (per-model config).
-        let raw_content = body_obj.get("choices")
+        let raw_content = body_obj
+            .get("choices")
             .and_then(|c| c.as_array())
             .and_then(|arr| arr.first())
             .and_then(|c| c.get("message"))
@@ -110,12 +149,16 @@ impl ClClient {
             id,
             object: "chat.completion".to_string(),
             created: chrono::Utc::now().timestamp() as u64,
-            model: body.get("model").and_then(|v| v.as_str()).unwrap_or("cl").to_string(),
+            model: body
+                .get("model")
+                .and_then(|v| v.as_str())
+                .unwrap_or("cl")
+                .to_string(),
             choices: vec![Choice {
                 index: 0,
                 message: Message {
                     role: "assistant".to_string(),
-                    content,
+                    content: content.map(Into::into),
                     tool_calls,
                     tool_call_id: None,
                     name: None,
@@ -123,13 +166,22 @@ impl ClClient {
                 },
                 finish_reason: finish.or(Some("stop".to_string())),
             }],
-            usage: usage_struct.or(Some(Usage { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 })),
+            usage: usage_struct.or(Some(Usage {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+            })),
         })
     }
 
-    pub async fn send_stream(&self, body: Value, cred: &ClCredential) -> Result<BoxStream<'static, Result<ChatCompletionChunk, GatewayError>>, GatewayError> {
+    pub async fn send_stream(
+        &self,
+        body: Value,
+        cred: &ClCredential,
+    ) -> Result<BoxStream<'static, Result<ChatCompletionChunk, GatewayError>>, GatewayError> {
         let url = format!("{}/v1/chat/completions", constants::BASE_URL);
-        let response = self.headers(self.http.post(&url), cred)
+        let response = self
+            .headers(self.http.post(&url), cred)
             .json(&body)
             .send()
             .await
@@ -138,10 +190,19 @@ impl ClClient {
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let text = response.text().await.unwrap_or_default();
-            return Err(GatewayError::ProviderHttpError { status, body: text, provider: "cl".into(), key_id: None });
+            return Err(GatewayError::ProviderHttpError {
+                status,
+                body: text,
+                provider: "cl".into(),
+                key_id: None,
+            });
         }
 
-        let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("cl").to_string();
+        let model = body
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("cl")
+            .to_string();
         let upstream = response.bytes_stream();
 
         let parsed = async_stream::try_stream! {
@@ -193,14 +254,28 @@ impl ClClient {
         Ok(parsed.boxed())
     }
 
-    fn parse_chunk(v: &Value, model: &str, usage: &mut Option<Usage>, content_buffer: &mut String) -> Option<ChatCompletionChunk> {
-        let choices = v.get("choices").and_then(|c| c.as_array()).cloned().unwrap_or_default();
+    fn parse_chunk(
+        v: &Value,
+        model: &str,
+        usage: &mut Option<Usage>,
+        content_buffer: &mut String,
+    ) -> Option<ChatCompletionChunk> {
+        let choices = v
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .cloned()
+            .unwrap_or_default();
         if choices.is_empty() {
             if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
                 *usage = Some(Usage {
-                    prompt_tokens: u.get("prompt_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
-                    completion_tokens: u.get("completion_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
-                    total_tokens: u.get("total_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
+                    prompt_tokens: u.get("prompt_tokens").and_then(|n| n.as_u64()).unwrap_or(0)
+                        as u32,
+                    completion_tokens: u
+                        .get("completion_tokens")
+                        .and_then(|n| n.as_u64())
+                        .unwrap_or(0) as u32,
+                    total_tokens: u.get("total_tokens").and_then(|n| n.as_u64()).unwrap_or(0)
+                        as u32,
                 });
             }
             return None;
@@ -216,34 +291,53 @@ impl ClClient {
         let reasoning_content = if model.contains(constants::HIDE_REASONING_MODEL) {
             None
         } else {
-            delta.get("reasoning").and_then(|c| c.as_str()).map(|s| s.to_string())
+            delta
+                .get("reasoning")
+                .and_then(|c| c.as_str())
+                .map(|s| s.to_string())
         };
-        let finish = choice.get("finish_reason").and_then(|f| f.as_str()).map(|s| s.to_string());
+        let finish = choice
+            .get("finish_reason")
+            .and_then(|f| f.as_str())
+            .map(|s| s.to_string());
 
         // Tool calls in streaming delta (ChunkToolCall — index-based)
-        let tool_calls = delta.get("tool_calls")
-            .and_then(|tc| serde_json::from_value::<Vec<crate::types::chat::ChunkToolCall>>(tc.clone()).ok());
+        let tool_calls = delta.get("tool_calls").and_then(|tc| {
+            serde_json::from_value::<Vec<crate::types::chat::ChunkToolCall>>(tc.clone()).ok()
+        });
 
         // Extract usage from provider_metadata (Cline-specific: delta.provider_metadata.deepseek)
         if let Some(pm) = delta.get("provider_metadata") {
             if let Some(ds) = pm.get("deepseek") {
-                let pt = ds.get("promptCacheHitTokens").and_then(|n| n.as_u64()).unwrap_or(0)
-                    + ds.get("promptCacheMissTokens").and_then(|n| n.as_u64()).unwrap_or(0);
+                let pt = ds
+                    .get("promptCacheHitTokens")
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(0)
+                    + ds.get("promptCacheMissTokens")
+                        .and_then(|n| n.as_u64())
+                        .unwrap_or(0);
                 let full_usage = Usage {
                     prompt_tokens: pt as u32,
                     completion_tokens: 0,
                     total_tokens: pt as u32,
                 };
-                if pt > 0 { *usage = Some(full_usage); }
+                if pt > 0 {
+                    *usage = Some(full_usage);
+                }
             }
         }
         // Also check for usage in the top-level v (some providers send it)
         if usage.is_none() {
             if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
                 *usage = Some(Usage {
-                    prompt_tokens: u.get("prompt_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
-                    completion_tokens: u.get("completion_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
-                    total_tokens: u.get("total_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
+                    prompt_tokens: u.get("prompt_tokens").and_then(|n| n.as_u64()).unwrap_or(0)
+                        as u32,
+                    completion_tokens: u
+                        .get("completion_tokens")
+                        .and_then(|n| n.as_u64())
+                        .unwrap_or(0) as u32,
+                    total_tokens: u.get("total_tokens").and_then(|n| n.as_u64()).unwrap_or(0)
+                        as u32,
                 });
             }
         }
@@ -260,7 +354,9 @@ impl ClClient {
         let has_reasoning = reasoning_content.is_some();
         let has_finish = finish.is_some();
         let has_tool_calls = tool_calls.is_some();
-        if !has_content && !has_reasoning && !has_finish && !has_tool_calls { return None; }
+        if !has_content && !has_reasoning && !has_finish && !has_tool_calls {
+            return None;
+        }
 
         Some(ChatCompletionChunk {
             id: format!("chatcmpl-cl-{}", chrono::Utc::now().timestamp()),
@@ -269,7 +365,12 @@ impl ClClient {
             model: model.to_string(),
             choices: vec![ChunkChoice {
                 index: idx,
-                delta: Delta { role: None, content, reasoning_content, tool_calls },
+                delta: Delta {
+                    role: None,
+                    content,
+                    reasoning_content,
+                    tool_calls,
+                },
                 finish_reason: finish,
             }],
             usage: usage.clone(),

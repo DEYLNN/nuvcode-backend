@@ -11,6 +11,8 @@ impl BjtCredential {
         if trimmed.is_empty() {
             return Err("Empty credential".into());
         }
-        Ok(BjtCredential { api_key: trimmed.to_string() })
+        Ok(Self {
+            api_key: trimmed.to_string(),
+        })
     }
 }

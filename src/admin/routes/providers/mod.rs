@@ -15,7 +15,9 @@ pub mod test;
 pub mod validate;
 
 pub use block::{api_block_model, api_unblock_model};
-pub use custom_models::{api_list_custom_models, api_add_custom_model_for_provider, api_remove_custom_model_for_provider};
+pub use custom_models::{
+    api_add_custom_model_for_provider, api_list_custom_models, api_remove_custom_model_for_provider,
+};
 pub use detail::api_provider_detail;
 pub use flags::{api_get_flags, api_toggle_flag};
 pub use list::api_providers;

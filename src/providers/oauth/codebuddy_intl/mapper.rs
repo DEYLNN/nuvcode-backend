@@ -24,9 +24,19 @@ impl CbaiMapper {
         let messages = body["messages"].as_array().cloned().unwrap_or_default();
         let mut transformed = vec![json!({"role":"system","content":"You are CodeBuddy Code."})];
         for message in messages {
-            if matches!(message.get("role").and_then(Value::as_str), Some("system" | "developer")) { continue; }
+            if matches!(
+                message.get("role").and_then(Value::as_str),
+                Some("system" | "developer")
+            ) {
+                continue;
+            }
             let mut message = message;
-            if message.get("role").and_then(Value::as_str) == Some("user") && message["content"].is_string() {
+            // Only plain-string user content is wrapped into a text block.
+            // Array content (multimodal parts) is already in block form and
+            // must pass through untouched — wrapping it would double-nest.
+            if message.get("role").and_then(Value::as_str) == Some("user")
+                && message["content"].is_string()
+            {
                 let text = message["content"].take();
                 message["content"] = json!([{"type":"text","text":text}]);
             }

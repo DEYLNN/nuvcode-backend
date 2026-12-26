@@ -259,7 +259,12 @@ impl KeyManager {
             selected.consecutive_use_count += 1;
             let key = selected.key.clone();
             drop(states);
-            for ks in self.states.lock().unwrap_or_else(|p| p.into_inner()).iter_mut() {
+            for ks in self
+                .states
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter_mut()
+            {
                 if ks.key.id != selected_id {
                     ks.consecutive_use_count = 0;
                 }
@@ -333,7 +338,8 @@ impl KeyManager {
         }
 
         if self.config.rpm > 0 {
-            ks.recent_picks.retain(|t| now.duration_since(*t) < RPM_WINDOW);
+            ks.recent_picks
+                .retain(|t| now.duration_since(*t) < RPM_WINDOW);
             if ks.recent_picks.len() as u32 >= self.config.rpm {
                 return Err(GatewayError::AllKeysRateLimited(
                     "Key hit its per-minute request cap".into(),
@@ -356,7 +362,7 @@ impl KeyManager {
                 ks.locked_at = None;
                 ks.locked_until = None;
                 ks.backoff_level = 0;
-                ks.consecutive_error_count = 0;  // reset on success
+                ks.consecutive_error_count = 0; // reset on success
                 ks.lock_reason.clear();
                 // Clear ONLY expired + current-model model locks.
                 // (9router clears just the current model + expired ones on success.)
@@ -373,7 +379,7 @@ impl KeyManager {
                 let _ = sqlx::query(
                     "UPDATE api_keys SET locked_until = NULL, last_error_status = NULL, \
                      last_error_message = NULL, last_error_at = $2, \
-                     backoff_level = 0 WHERE id = $1"
+                     backoff_level = 0 WHERE id = $1",
                 )
                 .bind(&kid)
                 .bind(&now_iso)
@@ -392,7 +398,9 @@ impl KeyManager {
     /// or allowing this transient status to auto-deactivate the key.
     pub fn cooldown_key(&self, key_id: &str, status: u16, reason: String, duration: Duration) {
         let now = Instant::now();
-        let expiry = now.checked_add(duration).unwrap_or(now + Duration::from_secs(900));
+        let expiry = now
+            .checked_add(duration)
+            .unwrap_or(now + Duration::from_secs(900));
         let cooldown_secs = duration.as_secs();
         let readable = if let Ok(v) = serde_json::from_str::<serde_json::Value>(&reason) {
             v["error"]["message"]
@@ -400,9 +408,21 @@ impl KeyManager {
                 .map(str::to_string)
                 .or_else(|| v["error"].as_str().map(str::to_string))
                 .or_else(|| v["message"].as_str().map(str::to_string))
-                .unwrap_or_else(|| reason.split('{').next().unwrap_or(&reason).trim().to_string())
+                .unwrap_or_else(|| {
+                    reason
+                        .split('{')
+                        .next()
+                        .unwrap_or(&reason)
+                        .trim()
+                        .to_string()
+                })
         } else {
-            reason.split('{').next().unwrap_or(&reason).trim().to_string()
+            reason
+                .split('{')
+                .next()
+                .unwrap_or(&reason)
+                .trim()
+                .to_string()
         };
 
         {
@@ -420,7 +440,10 @@ impl KeyManager {
 
         tracing::warn!(
             "Key '{}' temporarily cooled down for {} on '{}' for {}s",
-            key_id, status, "<account>", cooldown_secs
+            key_id,
+            status,
+            "<account>",
+            cooldown_secs
         );
 
         if let Some(pool) = &self.db_pool {
@@ -428,14 +451,13 @@ impl KeyManager {
             let kid = key_id.to_string();
             let status = status as i64;
             let message = readable;
-            let lock_until = (chrono::Utc::now()
-                + chrono::Duration::seconds(cooldown_secs as i64))
-                .to_rfc3339();
+            let lock_until =
+                (chrono::Utc::now() + chrono::Duration::seconds(cooldown_secs as i64)).to_rfc3339();
             let now_iso = chrono::Utc::now().to_rfc3339();
             tokio::spawn(async move {
                 let _ = sqlx::query(
                     "UPDATE api_keys SET locked_until = $1, last_error_status = $2, \
-                     last_error_message = $3, last_error_at = $4 WHERE id = $5"
+                     last_error_message = $3, last_error_at = $4 WHERE id = $5",
                 )
                 .bind(&lock_until)
                 .bind(status)
@@ -451,7 +473,13 @@ impl KeyManager {
     /// Lock a key for a specific model after error.
     /// `model=None` means account-level lock (all models).
     /// `model=Some(...)` means only that model is locked on this key.
-    pub fn lock_key_for_model(&self, key_id: &str, model: Option<&str>, status: u16, reason: String) {
+    pub fn lock_key_for_model(
+        &self,
+        key_id: &str,
+        model: Option<&str>,
+        status: u16,
+        reason: String,
+    ) {
         let now = Instant::now();
         let mut states = self.states.lock().unwrap_or_else(|p| p.into_inner());
 
@@ -483,9 +511,21 @@ impl KeyManager {
                 .map(|s| s.to_string())
                 .or_else(|| v["error"].as_str().map(|s| s.to_string()))
                 .or_else(|| v["message"].as_str().map(|s| s.to_string()))
-                .unwrap_or_else(|| reason.split('{').next().unwrap_or(&reason).trim().to_string())
+                .unwrap_or_else(|| {
+                    reason
+                        .split('{')
+                        .next()
+                        .unwrap_or(&reason)
+                        .trim()
+                        .to_string()
+                })
         } else {
-            reason.split('{').next().unwrap_or(&reason).trim().to_string()
+            reason
+                .split('{')
+                .next()
+                .unwrap_or(&reason)
+                .trim()
+                .to_string()
         };
 
         if let Some(ks) = states.iter_mut().find(|s| s.key.id == key_id) {
@@ -531,7 +571,11 @@ impl KeyManager {
             status,
             cooldown_secs,
             new_backoff,
-            if auto_deactivated { " — AUTO-DEACTIVATED" } else { "" }
+            if auto_deactivated {
+                " — AUTO-DEACTIVATED"
+            } else {
+                ""
+            }
         );
 
         // Persist to DB
@@ -576,10 +620,7 @@ impl KeyManager {
     pub fn active_count(&self) -> usize {
         let now = Instant::now();
         let states = self.states.lock().unwrap_or_else(|p| p.into_inner());
-        states
-            .iter()
-            .filter(|s| !s.is_locked(now))
-            .count()
+        states.iter().filter(|s| !s.is_locked(now)).count()
     }
 
     /// Total keys.
@@ -592,7 +633,9 @@ impl KeyManager {
     /// when re-enabling, since admin override is treated as a fresh start.
     pub fn set_active(&self, key_id: &str, active: bool) -> Result<(), GatewayError> {
         let mut states = self.states.lock().unwrap_or_else(|p| p.into_inner());
-        let ks = states.iter_mut().find(|s| s.key.id == key_id)
+        let ks = states
+            .iter_mut()
+            .find(|s| s.key.id == key_id)
             .ok_or_else(|| GatewayError::ProviderError(format!("Key not found: {}", key_id)))?;
         ks.key.is_active = active;
         if active {
@@ -661,7 +704,10 @@ mod rpm_tests {
 
         let states = km.states.lock().unwrap();
         let state = states.iter().find(|state| state.key.id == "k0").unwrap();
-        assert!(state.key.is_active, "429 cooldown must not deactivate the key");
+        assert!(
+            state.key.is_active,
+            "429 cooldown must not deactivate the key"
+        );
         assert_eq!(
             state.consecutive_error_count, 0,
             "429 cooldown must not count toward deactivation"
@@ -670,8 +716,15 @@ mod rpm_tests {
             state.backoff_level, 0,
             "429 cooldown is fixed, not exponential"
         );
-        let remaining = state.locked_until.unwrap().duration_since(Instant::now()).as_secs();
-        assert!((899..=900).contains(&remaining), "expected ~900s cooldown, got {remaining}s");
+        let remaining = state
+            .locked_until
+            .unwrap()
+            .duration_since(Instant::now())
+            .as_secs();
+        assert!(
+            (899..=900).contains(&remaining),
+            "expected ~900s cooldown, got {remaining}s"
+        );
     }
 
     // With rpm=1 and one key, the first pick succeeds and the second (same
@@ -679,7 +732,10 @@ mod rpm_tests {
     #[test]
     fn rpm_cap_one_key() {
         let km = KeyManager::new(vec![mk_key(0)], "sop").with_rpm(1);
-        assert!(km.next_excluding(None, &[]).is_ok(), "first request allowed");
+        assert!(
+            km.next_excluding(None, &[]).is_ok(),
+            "first request allowed"
+        );
         match km.next_excluding(None, &[]) {
             Err(GatewayError::AllKeysRateLimited(_)) => {}
             other => panic!("expected AllKeysRateLimited, got {other:?}"),
@@ -745,6 +801,9 @@ mod rpm_tests {
             !km.available_key_ids(&[]).contains(&"k1".to_string()),
             "locked key disappears from availability"
         );
-        assert!(km.commit_pick("k1").is_err(), "locked key cannot be dialled");
+        assert!(
+            km.commit_pick("k1").is_err(),
+            "locked key cannot be dialled"
+        );
     }
 }

@@ -1,10 +1,10 @@
-use std::sync::Arc;
-use axum::{Json, Router, routing::post};
+use crate::state::AppState;
+use axum::{routing::post, Json, Router};
+use chrono::Utc;
+use jsonwebtoken::{encode, EncodingKey, Header};
 use serde::Deserialize;
 use serde_json::json;
-use crate::state::AppState;
-use jsonwebtoken::{encode, Header, EncodingKey};
-use chrono::Utc;
+use std::sync::Arc;
 
 #[derive(Deserialize)]
 pub struct LoginRequest {
@@ -25,14 +25,19 @@ async fn login_handler(
 ) -> impl axum::response::IntoResponse {
     let expected = match &state.config.auth.admin_password {
         Some(p) if !p.is_empty() => p,
-        _ => return Err((
-            axum::http::StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "login_disabled", "message": "Admin password not set"})),
-        )),
+        _ => {
+            return Err((
+                axum::http::StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "login_disabled", "message": "Admin password not set"})),
+            ))
+        }
     };
 
     // Username from config, fallback ke "admin"
-    let expected_user = state.config.auth.admin_username
+    let expected_user = state
+        .config
+        .auth
+        .admin_username
         .as_deref()
         .unwrap_or("admin");
     if let Some(ref u) = req.username {
@@ -51,7 +56,11 @@ async fn login_handler(
         ));
     }
 
-    let secret = state.config.auth.jwt_secret.clone()
+    let secret = state
+        .config
+        .auth
+        .jwt_secret
+        .clone()
         .unwrap_or_else(|| "default-dev-secret-change-in-prod".into());
 
     let now = Utc::now().timestamp();
@@ -65,10 +74,13 @@ async fn login_handler(
         &Header::default(),
         &claims,
         &EncodingKey::from_secret(secret.as_bytes()),
-    ).map_err(|_| (
-        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({"error": "token_generation_failed"})),
-    ))?;
+    )
+    .map_err(|_| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "token_generation_failed"})),
+        )
+    })?;
 
     Ok(Json(json!({"token": token})))
 }

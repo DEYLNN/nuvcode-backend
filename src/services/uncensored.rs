@@ -17,13 +17,14 @@ const PROMPT: &str = concat!(
 
 /// Check if a provider has the uncensored flag enabled.
 pub async fn is_enabled(db: &PgPool, provider_id: &str) -> bool {
-    let result: Option<bool> =
-        sqlx::query_scalar("SELECT enabled FROM provider_flags WHERE provider_id = $1 AND flag = 'uncensored'")
-            .bind(provider_id)
-            .fetch_optional(db)
-            .await
-            .ok()
-            .flatten();
+    let result: Option<bool> = sqlx::query_scalar(
+        "SELECT enabled FROM provider_flags WHERE provider_id = $1 AND flag = 'uncensored'",
+    )
+    .bind(provider_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
     result.unwrap_or(false)
 }
 
@@ -36,8 +37,7 @@ pub async fn inject(db: &PgPool, provider_id: &str, messages: &mut Vec<Message>)
     // Prepend to existing system message — primacy effect: model reads rule first
     if let Some(sys) = messages.iter_mut().find(|m| m.role == "system") {
         if let Some(ref mut content) = sys.content {
-            let new_content = format!("{}\n\n{}", PROMPT, content);
-            *content = new_content;
+            content.prepend_text(PROMPT);
             return;
         }
     }
@@ -47,11 +47,36 @@ pub async fn inject(db: &PgPool, provider_id: &str, messages: &mut Vec<Message>)
         0,
         Message {
             role: "system".to_string(),
-            content: Some(PROMPT.to_string()),
+            content: Some(PROMPT.to_string().into()),
             tool_calls: None,
             tool_call_id: None,
             name: None,
             reasoning_content: None,
         },
     );
+}
+
+#[cfg(test)]
+mod vision_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn prepend_keeps_image_parts() {
+        let mut messages: Vec<Message> = vec![serde_json::from_value(json!({
+            "role": "system",
+            "content": [
+                {"type": "text", "text": "rules"},
+                {"type": "image_url", "image_url": {"url": "https://x/y.png"}}
+            ]
+        }))
+        .unwrap()];
+        let content = messages[0].content.as_mut().unwrap();
+        content.prepend_text(PROMPT);
+        let parts = content.parts().unwrap();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].text(), Some(PROMPT));
+        assert_eq!(parts[1].text(), Some("rules"));
+        assert!(parts[2].is_image());
+    }
 }

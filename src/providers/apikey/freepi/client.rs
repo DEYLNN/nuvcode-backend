@@ -122,7 +122,7 @@ impl FrpClient {
                 index: 0,
                 message: Message {
                     role: "assistant".to_string(),
-                    content,
+                    content: content.map(Into::into),
                     tool_calls: message
                         .get("tool_calls")
                         .and_then(|v| serde_json::from_value::<Vec<ToolCall>>(v.clone()).ok()),
@@ -339,7 +339,10 @@ mod tests {
         let end = json!({"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}});
         assert!(FrpClient::parse_chunk(&end, "m", &mut usage).is_none());
         let u = usage.expect("terminal usage captured");
-        assert_eq!((u.prompt_tokens, u.completion_tokens, u.total_tokens), (5, 7, 12));
+        assert_eq!(
+            (u.prompt_tokens, u.completion_tokens, u.total_tokens),
+            (5, 7, 12)
+        );
     }
 
     #[test]
@@ -347,7 +350,10 @@ mod tests {
         let mut usage = None;
         let c = json!({"choices": [{"index":0,"delta":{"reasoning_content":"thinking..."},"finish_reason":null}]});
         let chunk = FrpClient::parse_chunk(&c, "m", &mut usage).expect("reasoning chunk kept");
-        assert_eq!(chunk.choices[0].delta.reasoning_content.as_deref(), Some("thinking..."));
+        assert_eq!(
+            chunk.choices[0].delta.reasoning_content.as_deref(),
+            Some("thinking...")
+        );
         assert!(chunk.choices[0].delta.content.is_none());
     }
 }

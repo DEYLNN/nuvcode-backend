@@ -1,7 +1,7 @@
-pub mod manager;
 pub mod concurrency;
 pub mod error_classifier;
 pub mod key_manager;
+pub mod manager;
 pub mod registry;
 pub mod result;
 pub mod spec;

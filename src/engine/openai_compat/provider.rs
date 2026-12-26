@@ -5,12 +5,12 @@ use std::sync::Arc;
 use sqlx::PgPool;
 
 use crate::db::models::ApiKey;
+use crate::engine::helpers::lock_key_on_error;
 use crate::engine::openai_compat::auth::ApiKeyAuth;
 use crate::engine::openai_compat::client::Client;
 use crate::engine::openai_compat::config::OpenAIConfig;
 use crate::engine::openai_compat::mapper::Mapper;
 use crate::error::GatewayError;
-use crate::engine::helpers::lock_key_on_error;
 use crate::providers::key_manager::KeyManager;
 use crate::providers::result::{ChatResult, ChatStreamResult};
 use crate::providers::traits::Provider;
@@ -39,7 +39,11 @@ impl OpenAICompatibleProvider {
             name: config.provider_id.to_string(),
             display_name: config.provider_name.to_string(),
             version: format!("{}{}", config.base_url, config.chat_path),
-            capabilities: vec!["chat".to_string(), "models".to_string(), "streaming".to_string()],
+            capabilities: vec![
+                "chat".to_string(),
+                "models".to_string(),
+                "streaming".to_string(),
+            ],
             icon_path: format!("/public/providers/{}.png", config.provider_id),
             category: config.category.to_string(),
             icon_name: config.icon_name.to_string(),
@@ -102,11 +106,18 @@ impl Provider for OpenAICompatibleProvider {
                     excluded.push(key_id.clone());
                     last_error = Some(msg.clone());
                     last_status = Some(400);
-                    failed.push(crate::providers::result::FailedKeyAttempt { key_id: key_id.clone(), error: crate::error::GatewayError::ProviderError(msg) });
+                    failed.push(crate::providers::result::FailedKeyAttempt {
+                        key_id: key_id.clone(),
+                        error: crate::error::GatewayError::ProviderError(msg),
+                    });
                     continue;
                 }
             };
-            match self.client.chat_non_streaming(&auth, &key_id, &provider_req).await {
+            match self
+                .client
+                .chat_non_streaming(&auth, &key_id, &provider_req)
+                .await
+            {
                 Ok(resp) => {
                     let gateway_resp = self.mapper.to_gateway_response(&resp);
                     self.keys.mark_success(&key_id);
@@ -123,7 +134,10 @@ impl Provider for OpenAICompatibleProvider {
                     last_error = Some(msg.clone());
                     last_status = Some(st);
                     if c.retryable {
-                        failed.push(crate::providers::result::FailedKeyAttempt { key_id: key_id.clone(), error: e });
+                        failed.push(crate::providers::result::FailedKeyAttempt {
+                            key_id: key_id.clone(),
+                            error: e,
+                        });
                         excluded.push(key_id);
                         continue;
                     }
@@ -167,7 +181,10 @@ impl Provider for OpenAICompatibleProvider {
                     excluded.push(key_id.clone());
                     last_error = Some(e.to_string());
                     last_status = Some(400);
-                    failed.push(crate::providers::result::FailedKeyAttempt { key_id: key_id.clone(), error: e });
+                    failed.push(crate::providers::result::FailedKeyAttempt {
+                        key_id: key_id.clone(),
+                        error: e,
+                    });
                     continue;
                 }
             };
@@ -233,7 +250,10 @@ impl Provider for OpenAICompatibleProvider {
                     last_status = Some(st);
                     excluded.push(key_id.clone());
                     if c.retryable {
-                        failed.push(crate::providers::result::FailedKeyAttempt { key_id: key_id.clone(), error: e });
+                        failed.push(crate::providers::result::FailedKeyAttempt {
+                            key_id: key_id.clone(),
+                            error: e,
+                        });
                         continue;
                     }
                     return Err(e);
@@ -281,7 +301,13 @@ impl Provider for OpenAICompatibleProvider {
         Ok(())
     }
 
-    fn locked_keys(&self) -> Vec<(String, u64, String)> { self.keys.locked_keys() }
-    fn total_keys(&self) -> usize { self.keys.total_count() }
-    fn active_keys(&self) -> usize { self.keys.active_count() }
+    fn locked_keys(&self) -> Vec<(String, u64, String)> {
+        self.keys.locked_keys()
+    }
+    fn total_keys(&self) -> usize {
+        self.keys.total_count()
+    }
+    fn active_keys(&self) -> usize {
+        self.keys.active_count()
+    }
 }

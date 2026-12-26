@@ -119,7 +119,7 @@ impl SubqClient {
                 index: 0,
                 message: Message {
                     role: "assistant".to_string(),
-                    content,
+                    content: content.map(Into::into),
                     tool_calls: message
                         .get("tool_calls")
                         .and_then(|v| serde_json::from_value::<Vec<ToolCall>>(v.clone()).ok()),

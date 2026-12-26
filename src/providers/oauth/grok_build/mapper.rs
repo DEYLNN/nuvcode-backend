@@ -122,10 +122,15 @@ impl GbMapper {
 /// silently truncates reasoning and the response comes back as
 /// "Response truncated due to output length limit".
 fn build_responses_input(messages: &[crate::types::chat::Message]) -> Value {
-    let has_tools = messages.iter().any(|m| {
-        m.tool_calls.is_some() || m.tool_call_id.is_some()
-    });
-    if !has_tools {
+    let has_tools = messages
+        .iter()
+        .any(|m| m.tool_calls.is_some() || m.tool_call_id.is_some());
+    // Images require the structured content-array form: the flat string path
+    // cannot carry `input_image` items.
+    let has_images = messages
+        .iter()
+        .any(|m| m.content.as_ref().map(|c| c.has_images()).unwrap_or(false));
+    if !has_tools && !has_images {
         // Plain text chat — keep the simple flat string form.
         return Value::String(flatten_messages(messages));
     }
@@ -140,7 +145,7 @@ fn build_responses_input(messages: &[crate::types::chat::Message]) -> Value {
                     items.push(json!({
                         "type": "function_call_output",
                         "call_id": call_id,
-                        "output": m.content.clone().unwrap_or_default(),
+                        "output": m.content.as_ref().map(|c| c.text_lossy()).unwrap_or_default(),
                     }));
                 }
                 // Tool results without call_id are dropped — proxy
@@ -159,7 +164,7 @@ fn build_responses_input(messages: &[crate::types::chat::Message]) -> Value {
                                 "role": "assistant",
                                 "content": [{
                                     "type": "output_text",
-                                    "text": content,
+                                    "text": content.text_lossy(),
                                 }],
                             }));
                         }
@@ -180,21 +185,40 @@ fn build_responses_input(messages: &[crate::types::chat::Message]) -> Value {
                         "role": "assistant",
                         "content": [{
                             "type": "output_text",
-                            "text": content,
+                            "text": content.text_lossy(),
                         }],
                     }));
                 }
             }
             _ => {
-                // user / system / developer — flatten to message item.
-                let content = m.content.clone().unwrap_or_default();
+                // user / system / developer — flatten to message item, or emit
+                // per-part items when the message carries images.
+                let content_items: Vec<Value> = match &m.content {
+                    Some(crate::types::chat::MessageContent::Parts(parts))
+                        if parts.iter().any(|p| p.is_image()) =>
+                    {
+                        parts
+                            .iter()
+                            .filter_map(|p| match p.kind() {
+                                "text" => {
+                                    p.text().map(|t| json!({"type": "input_text", "text": t}))
+                                }
+                                "image_url" => p
+                                    .image_url()
+                                    .map(|u| json!({"type": "input_image", "image_url": u})),
+                                _ => None,
+                            })
+                            .collect()
+                    }
+                    _ => vec![json!({
+                        "type": "input_text",
+                        "text": m.content.as_ref().map(|c| c.text_lossy()).unwrap_or_default(),
+                    })],
+                };
                 items.push(json!({
                     "type": "message",
                     "role": m.role,
-                    "content": [{
-                        "type": if m.role == "system" { "input_text" } else { "input_text" },
-                        "text": content,
-                    }],
+                    "content": content_items,
                 }));
             }
         }
@@ -234,7 +258,11 @@ fn build_responses_input(messages: &[crate::types::chat::Message]) -> Value {
 fn flatten_messages(messages: &[crate::types::chat::Message]) -> String {
     let mut out = String::new();
     for m in messages {
-        let content = m.content.clone().unwrap_or_default();
+        let content = m
+            .content
+            .as_ref()
+            .map(|c| c.text_lossy())
+            .unwrap_or_default();
         if content.is_empty() {
             continue;
         }
@@ -503,22 +531,22 @@ impl ResponsesStreamParser {
                         .unwrap_or(false);
                     if !already_streamed {
                         if let Some(state) = self.tool_state.get(&output_index).cloned() {
-                        out.push(json!({
-                            "id": "gb",
-                            "object": "chat.completion.chunk",
-                            "created": ts,
-                            "model": "grok-4.5",
-                            "choices": [{
-                                "index": 0,
-                                "delta": {
-                                    "tool_calls": [{
-                                        "index": state.chunk_index,
-                                        "function": {"arguments": arguments},
-                                    }],
-                                },
-                                "finish_reason": null,
-                            }],
-                        }));
+                            out.push(json!({
+                                "id": "gb",
+                                "object": "chat.completion.chunk",
+                                "created": ts,
+                                "model": "grok-4.5",
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [{
+                                            "index": state.chunk_index,
+                                            "function": {"arguments": arguments},
+                                        }],
+                                    },
+                                    "finish_reason": null,
+                                }],
+                            }));
                         }
                     }
                 }
@@ -579,8 +607,14 @@ impl ResponsesStreamParser {
                     }],
                 });
                 if let Some(usage) = event.get("response").and_then(|r| r.get("usage")) {
-                    let input = usage.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let output = usage.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let input = usage
+                        .get("input_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let output = usage
+                        .get("output_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
                     let total = usage
                         .get("total_tokens")
                         .and_then(|v| v.as_u64())
@@ -615,4 +649,41 @@ fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod vision_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn req(messages: serde_json::Value) -> ChatCompletionRequest {
+        serde_json::from_value(json!({"model": "gb/grok-4", "messages": messages})).unwrap()
+    }
+
+    #[test]
+    fn image_message_forces_structured_input_with_input_image() {
+        let body = GbMapper.to_responses_request(req(json!([
+            {"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image_url", "image_url": "https://example.com/x.png"}
+            ]}
+        ])));
+        let input = body["input"].as_array().expect("structured array");
+        assert_eq!(
+            input[0]["content"],
+            json!([
+                {"type": "input_text", "text": "look"},
+                {"type": "input_image", "image_url": "https://example.com/x.png"}
+            ])
+        );
+    }
+
+    #[test]
+    fn text_only_chat_stays_flat_string() {
+        let body = GbMapper.to_responses_request(req(json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"}
+        ])));
+        assert_eq!(body["input"], json!("user: hi\nassistant: hello"));
+    }
 }

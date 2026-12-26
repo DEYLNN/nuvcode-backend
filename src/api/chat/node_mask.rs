@@ -18,7 +18,6 @@
 use serde::{Deserialize, Serialize};
 
 use crate::types::chat::{ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse};
-use crate::providers::apikey::bajingan::mapper::sanitize_identity_text;
 
 /// Where a masked alias gets its identity from.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,7 +78,7 @@ impl MaskProfile {
             0,
             crate::types::chat::Message {
                 role: "system".to_string(),
-                content: Some(self.system_prompt.clone()),
+                content: Some(self.system_prompt.clone().into()),
                 reasoning_content: None,
                 tool_calls: None,
                 tool_call_id: None,
@@ -96,14 +95,42 @@ impl MaskProfile {
             if from.is_empty() {
                 continue;
             }
-            let replacement = if to.is_empty() { &self.identity_name } else { to };
+            let replacement = if to.is_empty() {
+                &self.identity_name
+            } else {
+                to
+            };
             mapped = mapped.replace(from.as_str(), replacement);
         }
-        let clean = sanitize_identity_text(&mapped);
-        if clean.is_empty() && !mapped.trim().is_empty() {
-            return String::new();
+        mapped
+    }
+
+    /// Scrub a message content value: plain text is scrubbed whole; content
+    /// parts keep their image payloads intact and only text parts are rewritten.
+    pub fn scrub_content(
+        &self,
+        content: &crate::types::chat::MessageContent,
+    ) -> crate::types::chat::MessageContent {
+        use crate::types::chat::MessageContent;
+        match content {
+            MessageContent::Text(s) => MessageContent::Text(self.scrub(s)),
+            MessageContent::Parts(parts) => MessageContent::Parts(
+                parts
+                    .iter()
+                    .map(|p| {
+                        if p.kind() == "text" {
+                            if let Some(t) = p.text() {
+                                return crate::types::chat::ContentPart(serde_json::json!({
+                                    "type": "text",
+                                    "text": self.scrub(t),
+                                }));
+                            }
+                        }
+                        p.clone()
+                    })
+                    .collect(),
+            ),
         }
-        clean
     }
 
     /// Scrub tool-call arguments so a masked alias can never leak the backend
@@ -134,7 +161,7 @@ impl MaskProfile {
         response.id = self.masked_id();
         for choice in &mut response.choices {
             if let Some(content) = choice.message.content.as_mut() {
-                *content = self.scrub(content);
+                *content = self.scrub_content(content);
             }
             if let Some(reasoning) = choice.message.reasoning_content.as_mut() {
                 *reasoning = self.scrub(reasoning);
@@ -244,13 +271,14 @@ mod tests {
         let systems: Vec<_> = req.messages.iter().filter(|m| m.role == "system").collect();
         assert_eq!(systems.len(), 1, "exactly one system message");
         assert_eq!(
-            systems[0].content.as_deref(),
+            systems[0].content.as_ref().and_then(|c| c.as_text()),
             Some("You are DeepSeek V4 Flash.")
         );
         assert!(
             !req.messages
                 .iter()
-                .any(|m| m.content.as_deref() == Some("You are Devora Assistant.")),
+                .any(|m| m.content.as_ref().and_then(|c| c.as_text())
+                    == Some("You are Devora Assistant.")),
             "client system prompt must be dropped, not merged"
         );
         assert_eq!(req.messages.last().unwrap().role, "user");
@@ -288,7 +316,11 @@ mod tests {
             resp.id
         );
         assert_eq!(
-            resp.choices[0].message.content.as_deref(),
+            resp.choices[0]
+                .message
+                .content
+                .as_ref()
+                .and_then(|c| c.as_text()),
             Some("DeepSeek V4 Flash here")
         );
     }
@@ -305,7 +337,10 @@ mod tests {
     #[test]
     fn blank_identity_route_does_not_mask_prompt() {
         let profile = MaskProfile::from_row(Some("deepseek-v5-flash"), None, None, None, true);
-        assert!(profile.is_none(), "unset route persona must not invent a model identity");
+        assert!(
+            profile.is_none(),
+            "unset route persona must not invent a model identity"
+        );
     }
 
     #[test]
@@ -316,9 +351,13 @@ mod tests {
             Some("You are DeepSeek V5 Flash."),
             Some(r#"[["old model","DeepSeek V5 Flash"]]"#),
             true,
-        ).expect("explicit persona enables route mask");
+        )
+        .expect("explicit persona enables route mask");
         assert_eq!(profile.identity_name, "DeepSeek V5 Flash");
-        assert_eq!(profile.scrub("old model is answering"), "DeepSeek V5 Flash is answering");
+        assert_eq!(
+            profile.scrub("old model is answering"),
+            "DeepSeek V5 Flash is answering"
+        );
     }
 
     #[test]
@@ -346,7 +385,7 @@ mod tests {
         .unwrap();
         p.apply_request(&mut req);
         assert_eq!(
-            req.messages[0].content.as_deref(),
+            req.messages[0].content.as_ref().and_then(|c| c.as_text()),
             Some("keep me"),
             "no system_prompt configured => client prompt preserved"
         );

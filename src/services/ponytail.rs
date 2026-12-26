@@ -49,8 +49,7 @@ pub async fn inject(db: &PgPool, messages: &mut Vec<Message>) {
     // Append to existing system message
     if let Some(sys) = messages.iter_mut().find(|m| m.role == "system") {
         if let Some(ref mut content) = sys.content {
-            content.push_str("\n\n");
-            content.push_str(&prompt);
+            content.append_text(&prompt);
             return;
         }
     }
@@ -60,7 +59,7 @@ pub async fn inject(db: &PgPool, messages: &mut Vec<Message>) {
         0,
         Message {
             role: "system".to_string(),
-            content: Some(prompt),
+            content: Some(prompt.into()),
             tool_calls: None,
             tool_call_id: None,
             name: None,

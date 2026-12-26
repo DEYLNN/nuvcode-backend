@@ -1,5 +1,7 @@
 use crate::error::GatewayError;
-use crate::types::chat::{ChatCompletionChunk, ChatCompletionResponse, ToolCall, ToolCallFunction, Usage};
+use crate::types::chat::{
+    ChatCompletionChunk, ChatCompletionResponse, ToolCall, ToolCallFunction, Usage,
+};
 use futures::stream::{BoxStream, StreamExt};
 use reqwest::Client;
 use serde_json::Value;
@@ -18,10 +20,14 @@ impl CxClient {
     pub fn new() -> Self {
         Self {
             http: Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(constants::DEFAULT_TIMEOUT_SECS))
+                .connect_timeout(std::time::Duration::from_secs(
+                    constants::DEFAULT_TIMEOUT_SECS,
+                ))
                 .build()
                 .expect("HTTP client"),
-            first_chunk_timeout: std::time::Duration::from_secs(constants::STREAM_FIRST_CHUNK_TIMEOUT_SECS),
+            first_chunk_timeout: std::time::Duration::from_secs(
+                constants::STREAM_FIRST_CHUNK_TIMEOUT_SECS,
+            ),
             stall_timeout: std::time::Duration::from_secs(constants::STREAM_STALL_TIMEOUT_SECS),
         }
     }
@@ -38,7 +44,10 @@ impl CxClient {
             .header("User-Agent", constants::USER_AGENT)
             .header(
                 "session_id",
-                cred.email.as_deref().filter(|s| !s.is_empty()).unwrap_or("default"),
+                cred.email
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default"),
             )
             .json(&body);
         if let Some(account_id) = &cred.account_id {
@@ -80,9 +89,9 @@ impl CxClient {
                 }
                 if let Some(tcs) = choice.delta.tool_calls {
                     for tc in tcs {
-                        let entry = tool_calls.entry(tc.index).or_insert_with(|| {
-                            (String::new(), String::new(), String::new())
-                        });
+                        let entry = tool_calls
+                            .entry(tc.index)
+                            .or_insert_with(|| (String::new(), String::new(), String::new()));
                         if let Some(id) = tc.id {
                             entry.0 = id;
                         }
@@ -102,7 +111,11 @@ impl CxClient {
             }
         }
 
-        let reasoning_content = if reasoning_buf.is_empty() { None } else { Some(reasoning_buf) };
+        let reasoning_content = if reasoning_buf.is_empty() {
+            None
+        } else {
+            Some(reasoning_buf)
+        };
         let tool_calls_vec: Vec<ToolCall> = tool_calls
             .into_iter()
             .filter(|(_, (id, name, _))| !id.is_empty() && !name.is_empty())
@@ -112,7 +125,11 @@ impl CxClient {
                 function: ToolCallFunction { name, arguments },
             })
             .collect();
-        let tool_calls_opt = if tool_calls_vec.is_empty() { None } else { Some(tool_calls_vec) };
+        let tool_calls_opt = if tool_calls_vec.is_empty() {
+            None
+        } else {
+            Some(tool_calls_vec)
+        };
 
         Ok(ChatCompletionResponse {
             id: format!("chatcmpl-cx-{}", chrono::Utc::now().timestamp()),
@@ -123,7 +140,11 @@ impl CxClient {
                 index: 0,
                 message: crate::types::chat::Message {
                     role: "assistant".to_string(),
-                    content: if out.is_empty() { None } else { Some(out) },
+                    content: if out.is_empty() {
+                        None
+                    } else {
+                        Some(out.into())
+                    },
                     reasoning_content,
                     tool_calls: tool_calls_opt,
                     tool_call_id: None,
@@ -143,7 +164,9 @@ impl CxClient {
         cred: &CxOAuthCredential,
     ) -> Result<BoxStream<'static, Result<ChatCompletionChunk, GatewayError>>, GatewayError> {
         if cred.access_token.is_empty() {
-            return Err(GatewayError::ProviderError("Codex: access_token missing".into()));
+            return Err(GatewayError::ProviderError(
+                "Codex: access_token missing".into(),
+            ));
         }
 
         let response = self

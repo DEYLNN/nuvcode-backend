@@ -15,22 +15,35 @@ use crate::types::provider::ProviderMetadata;
 use super::auth::BjtCredential;
 use super::client::BjtClient;
 use super::constants;
-use super::guard::ResellerGuard;
+use super::guard::BjtGuard;
 use super::mapper::BjtMapper;
 
-/// Bajingan Tech provider — locks keys on 401/403 (dead/invalid credentials).
-/// Other errors (429, 5xx) do not lock — key stays available for retry.
+/// Locks only invalid credentials; non-auth upstream and transport errors are retryable.
 fn should_lock_error(status: u16) -> bool {
-    status == 401 || status == 403
+    status == 401
 }
 
+#[cfg(test)]
+mod lock_policy_tests {
+    use super::should_lock_error;
+
+    #[test]
+    fn locks_only_http_401() {
+        let bjt = should_lock_error(401);
+        assert!(bjt);
+        for status in [400, 403, 404, 408, 422, 429, 500, 502, 503, 504] {
+            assert!(!should_lock_error(status), "unexpected lock for {status}");
+        }
+    }
+}
+
+/// Each request tries every key at most once, then returns the last upstream error.
 pub struct BjtProvider {
     metadata: ProviderMetadata,
     keys: KeyManager,
     client: BjtClient,
     mapper: BjtMapper,
-    /// Self-imposed upstream-ban guard (request volume + model diversity).
-    guard: ResellerGuard,
+    guard: BjtGuard,
 }
 
 impl BjtProvider {
@@ -57,33 +70,7 @@ impl BjtProvider {
             keys: KeyManager::new_with_pool(keys, constants::PROVIDER_ID, Some((*db).clone())),
             client: BjtClient::new(),
             mapper: BjtMapper,
-            guard: ResellerGuard::from_env(),
-        }
-    }
-
-    /// Refuse the request locally when our own budget would push the key into the
-    /// upstream "reseller pattern" that triggers SpamGuard auto-bans. Returns 429
-    /// so a combo falls through to its next tier; never locks the key.
-    fn admit_or_reject(&self, request: &ChatCompletionRequest) -> Result<(), GatewayError> {
-        let model = request
-            .model
-            .strip_prefix("bjt/")
-            .unwrap_or(&request.model);
-        match self.guard.admit(model) {
-            Ok(()) => Ok(()),
-            Err(reason) => {
-                let (reqs, models) = self.guard.snapshot();
-                tracing::warn!(
-                    "BJT GUARD: refusing {} (window: {} req, {} models) — {}",
-                    model, reqs, models, reason
-                );
-                Err(GatewayError::ProviderHttpError {
-                    status: 429,
-                    body: crate::error::bjt_public_error(429).into(),
-                    provider: constants::PROVIDER_ID.to_string(),
-                    key_id: None,
-                })
-            }
+            guard: BjtGuard::from_env(),
         }
     }
 
@@ -98,6 +85,17 @@ impl BjtProvider {
             })
             .collect()
     }
+
+    fn build_body(&self, request: &ChatCompletionRequest, stream: bool) -> serde_json::Value {
+        self.mapper.build_body(request, stream)
+    }
+
+    fn admit_request(&self, request: &ChatCompletionRequest) -> Result<(), GatewayError> {
+        let model = request.model.strip_prefix("bjt/").unwrap_or(&request.model);
+        self.guard
+            .admit(model)
+            .map_err(GatewayError::AllKeysRateLimited)
+    }
 }
 
 #[async_trait]
@@ -110,8 +108,8 @@ impl Provider for BjtProvider {
         &self,
         request: ChatCompletionRequest,
     ) -> Result<ChatResult, GatewayError> {
-        self.admit_or_reject(&request)?;
-        let body = self.mapper.build_body(&request, false);
+        self.admit_request(&request)?;
+        let body = self.build_body(&request, false);
         let mut failed: Vec<FailedKeyAttempt> = Vec::new();
         let mut excluded: Vec<String> = Vec::new();
         let mut last_error: Option<String> = None;
@@ -148,14 +146,13 @@ impl Provider for BjtProvider {
                     });
                 }
                 Err(e) => {
-                    let st = e.http_status().unwrap_or(502);
-                    let msg = e.to_string();
-                    if should_lock_error(st) {
-                        self.keys.lock_key(&key_id, st, msg.clone());
+                    let status = e.http_status().unwrap_or(502);
+                    if should_lock_error(status) {
+                        self.keys.lock_key(&key_id, status, e.to_string());
                     }
                     excluded.push(key_id.clone());
-                    last_status = Some(st);
-                    last_error = Some(msg);
+                    last_status = Some(status);
+                    last_error = Some(e.to_string());
                     failed.push(FailedKeyAttempt { key_id, error: e });
                     continue;
                 }
@@ -170,7 +167,7 @@ impl Provider for BjtProvider {
             });
         }
         Err(GatewayError::NoAvailableKeys(
-            "No keys configured for this provider".into(),
+            "No BJT keys configured".into(),
         ))
     }
 
@@ -178,8 +175,8 @@ impl Provider for BjtProvider {
         &self,
         request: ChatCompletionRequest,
     ) -> Result<ChatStreamResult, GatewayError> {
-        self.admit_or_reject(&request)?;
-        let body = self.mapper.build_body(&request, true);
+        self.admit_request(&request)?;
+        let body = self.build_body(&request, true);
         let mut failed: Vec<FailedKeyAttempt> = Vec::new();
         let mut excluded: Vec<String> = Vec::new();
         let mut last_attempted_key_id: Option<String> = None;
@@ -188,7 +185,7 @@ impl Provider for BjtProvider {
         let total = self.keys.total_count();
         if total == 0 {
             return Err(GatewayError::NoAvailableKeys(
-                "No keys configured for this provider".into(),
+                "No BJT keys configured".into(),
             ));
         }
         for _ in 0..total {
@@ -222,14 +219,13 @@ impl Provider for BjtProvider {
                     });
                 }
                 Err(e) => {
-                    let st = e.http_status().unwrap_or(502);
-                    let msg = e.to_string();
-                    if should_lock_error(st) {
-                        self.keys.lock_key(&key_id, st, msg.clone());
+                    let status = e.http_status().unwrap_or(502);
+                    if should_lock_error(status) {
+                        self.keys.lock_key(&key_id, status, e.to_string());
                     }
                     excluded.push(key_id.clone());
-                    last_status = Some(st);
-                    last_error = Some(msg);
+                    last_status = Some(status);
+                    last_error = Some(e.to_string());
                     failed.push(FailedKeyAttempt { key_id, error: e });
                     continue;
                 }

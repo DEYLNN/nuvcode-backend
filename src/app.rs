@@ -2,9 +2,9 @@ use axum::Router;
 
 use tower_http::cors::CorsLayer;
 
-use axum::middleware::{from_fn, from_fn_with_state};
 use crate::middleware;
 use crate::state::AppState;
+use axum::middleware::{from_fn, from_fn_with_state};
 
 /// Request-body cap for the gateway.
 ///
@@ -43,17 +43,17 @@ pub fn build(state: AppState) -> Router {
     // Provider icons live in `frontend/public/providers/` (single source of
     // truth, owned by FE). Serve via absolute path so cwd doesn't matter —
     // binary can be launched from `backend/` (cargo run) or elsewhere.
-    let static_assets = axum::Router::new()
-        .nest_service(
-            "/public/providers",
-            ServeDir::new("../frontend/public/providers"),
-        );
+    let static_assets = axum::Router::new().nest_service(
+        "/public/providers",
+        ServeDir::new("../frontend/public/providers"),
+    );
 
     // SPA: serve admin build assets, fallback to index.html for client-side routing
     use tower_http::services::{ServeDir, ServeFile};
-    let spa = axum::Router::new()
-        .nest_service("/admin", ServeDir::new("public/admin")
-            .fallback(ServeFile::new("public/admin/index.html")));
+    let spa = axum::Router::new().nest_service(
+        "/admin",
+        ServeDir::new("public/admin").fallback(ServeFile::new("public/admin/index.html")),
+    );
 
     health
         .merge(docs)
@@ -61,8 +61,14 @@ pub fn build(state: AppState) -> Router {
         .merge(admin)
         .merge(static_assets)
         .merge(spa)
-        .layer(from_fn_with_state(shared.clone(), middleware::logging::logging_middleware))
-        .layer(from_fn_with_state(shared.clone(), middleware::auth::auth_middleware))
+        .layer(from_fn_with_state(
+            shared.clone(),
+            middleware::logging::logging_middleware,
+        ))
+        .layer(from_fn_with_state(
+            shared.clone(),
+            middleware::auth::auth_middleware,
+        ))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(CorsLayer::permissive())
 }

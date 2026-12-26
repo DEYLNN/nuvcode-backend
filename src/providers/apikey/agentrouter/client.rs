@@ -15,7 +15,9 @@ use super::constants;
 /// `RESPONSES_ONLY_MODELS`, meaning it only supports `/v1/responses`.
 fn is_responses_model(model: &str) -> bool {
     let stripped = model.strip_prefix("agr/").unwrap_or(model);
-    constants::RESPONSES_ONLY_MODELS.iter().any(|m| *m == stripped)
+    constants::RESPONSES_ONLY_MODELS
+        .iter()
+        .any(|m| *m == stripped)
 }
 
 pub struct AgrClient {
@@ -50,10 +52,7 @@ impl AgrClient {
         body: Value,
         cred: &AgrCredential,
     ) -> Result<ChatCompletionResponse, GatewayError> {
-        let model = body
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("");
         if is_responses_model(model) {
             return self.send_collect_responses(body, cred).await;
         }
@@ -121,7 +120,7 @@ impl AgrClient {
                 index: 0,
                 message: Message {
                     role: "assistant".to_string(),
-                    content,
+                    content: content.map(Into::into),
                     tool_calls: message
                         .get("tool_calls")
                         .and_then(|v| serde_json::from_value::<Vec<ToolCall>>(v.clone()).ok()),
@@ -151,10 +150,7 @@ impl AgrClient {
         body: Value,
         cred: &AgrCredential,
     ) -> Result<BoxStream<'static, Result<ChatCompletionChunk, GatewayError>>, GatewayError> {
-        let model = body
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("");
         if is_responses_model(model) {
             return self.send_stream_responses(body, cred).await;
         }
@@ -369,7 +365,10 @@ impl AgrClient {
                                     if c_item.get("type").and_then(|t| t.as_str())
                                         == Some("output_text")
                                     {
-                                        c_item.get("text").and_then(|t| t.as_str()).map(String::from)
+                                        c_item
+                                            .get("text")
+                                            .and_then(|t| t.as_str())
+                                            .map(String::from)
                                     } else {
                                         None
                                     }
@@ -383,18 +382,9 @@ impl AgrClient {
 
         // Map usage: input_tokens → prompt_tokens, output_tokens → completion_tokens
         let usage = json.get("usage").map(|u| Usage {
-            prompt_tokens: u
-                .get("input_tokens")
-                .and_then(|n| n.as_u64())
-                .unwrap_or(0) as u32,
-            completion_tokens: u
-                .get("output_tokens")
-                .and_then(|n| n.as_u64())
-                .unwrap_or(0) as u32,
-            total_tokens: u
-                .get("total_tokens")
-                .and_then(|n| n.as_u64())
-                .unwrap_or(0) as u32,
+            prompt_tokens: u.get("input_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
+            completion_tokens: u.get("output_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
+            total_tokens: u.get("total_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
         });
 
         Ok(ChatCompletionResponse {
@@ -414,7 +404,7 @@ impl AgrClient {
                 index: 0,
                 message: Message {
                     role: "assistant".to_string(),
-                    content,
+                    content: content.map(Into::into),
                     tool_calls: None,
                     tool_call_id: None,
                     name: None,

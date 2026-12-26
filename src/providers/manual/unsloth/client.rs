@@ -19,7 +19,9 @@ impl UnslothClient {
     pub fn new() -> Self {
         Self {
             http: Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(constants::DEFAULT_TIMEOUT_SECS))
+                .connect_timeout(std::time::Duration::from_secs(
+                    constants::DEFAULT_TIMEOUT_SECS,
+                ))
                 .build()
                 .expect("Failed to build HTTP client"),
         }
@@ -62,35 +64,69 @@ impl UnslothClient {
             .await
             .map_err(|e| GatewayError::ProviderError(format!("Uns parse: {}", e)))?;
 
-        let choice = json.get("choices").and_then(|c| c.as_array()).and_then(|arr| arr.first()).cloned().unwrap_or_default();
+        let choice = json
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|arr| arr.first())
+            .cloned()
+            .unwrap_or_default();
         let message = choice.get("message").cloned().unwrap_or_default();
-        let raw_content = message.get("content").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-        let content = if raw_content.is_empty() { None } else { Some(raw_content) };
+        let raw_content = message
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let content = if raw_content.is_empty() {
+            None
+        } else {
+            Some(raw_content)
+        };
 
         let usage = json.get("usage").map(|u| Usage {
             prompt_tokens: u.get("prompt_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
-            completion_tokens: u.get("completion_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
+            completion_tokens: u
+                .get("completion_tokens")
+                .and_then(|n| n.as_u64())
+                .unwrap_or(0) as u32,
             total_tokens: u.get("total_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
         });
 
         Ok(ChatCompletionResponse {
-            id: json.get("id").and_then(|v| v.as_str()).unwrap_or("uns-unknown").to_string(),
+            id: json
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("uns-unknown")
+                .to_string(),
             object: "chat.completion".to_string(),
             created: chrono::Utc::now().timestamp() as u64,
-            model: json.get("model").and_then(|v| v.as_str()).unwrap_or("uns").to_string(),
+            model: json
+                .get("model")
+                .and_then(|v| v.as_str())
+                .unwrap_or("uns")
+                .to_string(),
             choices: vec![Choice {
                 index: 0,
                 message: Message {
                     role: "assistant".to_string(),
-                    content,
-                    tool_calls: message.get("tool_calls").and_then(|v| serde_json::from_value::<Vec<ToolCall>>(v.clone()).ok()),
+                    content: content.map(Into::into),
+                    tool_calls: message
+                        .get("tool_calls")
+                        .and_then(|v| serde_json::from_value::<Vec<ToolCall>>(v.clone()).ok()),
                     tool_call_id: None,
                     name: None,
                     reasoning_content: None,
                 },
-                finish_reason: choice.get("finish_reason").and_then(|v| v.as_str()).map(|s| s.to_string()).or(Some("stop".to_string())),
+                finish_reason: choice
+                    .get("finish_reason")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .or(Some("stop".to_string())),
             }],
-            usage: usage.or(Some(Usage { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 })),
+            usage: usage.or(Some(Usage {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+            })),
         })
     }
 
@@ -119,7 +155,11 @@ impl UnslothClient {
             });
         }
 
-        let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("uns").to_string();
+        let model = body
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("uns")
+            .to_string();
         let upstream = response.bytes_stream();
 
         let parsed = async_stream::try_stream! {
@@ -173,13 +213,22 @@ impl UnslothClient {
         usage: &mut Option<Usage>,
         content_buffer: &mut String,
     ) -> Option<ChatCompletionChunk> {
-        let choices = v.get("choices").and_then(|c| c.as_array()).cloned().unwrap_or_default();
+        let choices = v
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .cloned()
+            .unwrap_or_default();
         if choices.is_empty() {
             if let Some(u) = v.get("usage") {
                 *usage = Some(Usage {
-                    prompt_tokens: u.get("prompt_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
-                    completion_tokens: u.get("completion_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
-                    total_tokens: u.get("total_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
+                    prompt_tokens: u.get("prompt_tokens").and_then(|n| n.as_u64()).unwrap_or(0)
+                        as u32,
+                    completion_tokens: u
+                        .get("completion_tokens")
+                        .and_then(|n| n.as_u64())
+                        .unwrap_or(0) as u32,
+                    total_tokens: u.get("total_tokens").and_then(|n| n.as_u64()).unwrap_or(0)
+                        as u32,
                 });
             }
             return None;
@@ -190,7 +239,10 @@ impl UnslothClient {
         if let Some(raw) = delta.get("content").and_then(|c| c.as_str()) {
             content_buffer.push_str(raw);
         }
-        let finish = choice.get("finish_reason").and_then(|f| f.as_str()).map(|s| s.to_string());
+        let finish = choice
+            .get("finish_reason")
+            .and_then(|f| f.as_str())
+            .map(|s| s.to_string());
 
         let tool_calls = delta.get("tool_calls").and_then(|tc| {
             serde_json::from_value::<Vec<crate::types::chat::ChunkToolCall>>(tc.clone()).ok()
@@ -199,9 +251,14 @@ impl UnslothClient {
         if usage.is_none() {
             if let Some(u) = v.get("usage") {
                 *usage = Some(Usage {
-                    prompt_tokens: u.get("prompt_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
-                    completion_tokens: u.get("completion_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
-                    total_tokens: u.get("total_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
+                    prompt_tokens: u.get("prompt_tokens").and_then(|n| n.as_u64()).unwrap_or(0)
+                        as u32,
+                    completion_tokens: u
+                        .get("completion_tokens")
+                        .and_then(|n| n.as_u64())
+                        .unwrap_or(0) as u32,
+                    total_tokens: u.get("total_tokens").and_then(|n| n.as_u64()).unwrap_or(0)
+                        as u32,
                 });
             }
         }
@@ -226,7 +283,12 @@ impl UnslothClient {
             model: model.to_string(),
             choices: vec![ChunkChoice {
                 index: idx,
-                delta: Delta { role: None, content, reasoning_content: None, tool_calls },
+                delta: Delta {
+                    role: None,
+                    content,
+                    reasoning_content: None,
+                    tool_calls,
+                },
                 finish_reason: finish,
             }],
             usage: usage.clone(),

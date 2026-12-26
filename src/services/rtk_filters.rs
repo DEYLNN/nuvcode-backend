@@ -2,17 +2,9 @@
 // Filters split into src/services/rtk/filters/<name>.rs for maintainability.
 
 pub use crate::services::rtk::filters::{
-    git_diff::git_diff,
-    git_status::git_status,
-    grep::grep,
-    find::find,
-    dedup_log::dedup_log,
-    smart_truncate::smart_truncate,
-    read_numbered::read_numbered,
-    build_output::build_output,
-    tree::tree,
-    ls::ls,
-    search_list::search_list,
+    build_output::build_output, dedup_log::dedup_log, find::find, git_diff::git_diff,
+    git_status::git_status, grep::grep, ls::ls, read_numbered::read_numbered,
+    search_list::search_list, smart_truncate::smart_truncate, tree::tree,
 };
 
 pub const RAW_CAP: usize = 10 * 1024 * 1024;

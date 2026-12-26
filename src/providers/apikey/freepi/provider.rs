@@ -106,6 +106,26 @@ impl FrpProvider {
     }
 }
 
+/// Reject image input locally.
+///
+/// freepi's upstream answers 403 `image_input_not_allowed` for any request
+/// carrying an image part, so dispatching one burns a key attempt and an
+/// upstream round-trip for a guaranteed failure. Both entry points call this
+/// first: the gateway route AND the combo/node tier loop (which dispatches to
+/// `chat_completion` directly, bypassing `api/chat/mod.rs`).
+fn reject_images(request: &ChatCompletionRequest) -> Result<(), GatewayError> {
+    let has_images = request
+        .messages
+        .iter()
+        .any(|m| m.content.as_ref().map(|c| c.has_images()).unwrap_or(false));
+    if has_images {
+        return Err(GatewayError::ImagesNotSupported {
+            model: request.model.clone(),
+        });
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl Provider for FrpProvider {
     fn metadata(&self) -> ProviderMetadata {
@@ -116,6 +136,7 @@ impl Provider for FrpProvider {
         &self,
         request: ChatCompletionRequest,
     ) -> Result<ChatResult, GatewayError> {
+        reject_images(&request)?;
         let body = self.mapper.build_body(&request, false);
         let mut failed: Vec<FailedKeyAttempt> = Vec::new();
         let mut excluded: Vec<String> = Vec::new();
@@ -190,6 +211,7 @@ impl Provider for FrpProvider {
         &self,
         request: ChatCompletionRequest,
     ) -> Result<ChatStreamResult, GatewayError> {
+        reject_images(&request)?;
         let body = self.mapper.build_body(&request, true);
         let mut failed: Vec<FailedKeyAttempt> = Vec::new();
         let mut excluded: Vec<String> = Vec::new();
@@ -279,6 +301,13 @@ impl Provider for FrpProvider {
     }
     fn active_keys(&self) -> usize {
         self.keys.active_count()
+    }
+
+    /// freepi's upstream rejects every image request with 403
+    /// `image_input_not_allowed`. Declaring that here turns it into an instant
+    /// local 400 instead of a wasted upstream round-trip + burned key budget.
+    fn accepts_images(&self) -> bool {
+        false
     }
 }
 
@@ -433,7 +462,7 @@ mod tests {
             model: "frp/test-model".to_string(),
             messages: vec![crate::types::chat::Message {
                 role: "user".to_string(),
-                content: Some("test".to_string()),
+                content: Some("test".to_string().into()),
                 reasoning_content: None,
                 tool_calls: None,
                 tool_call_id: None,
@@ -467,5 +496,71 @@ mod tests {
         for status in [400u16, 402, 403, 408, 500, 502, 503, 504] {
             assert!(!should_lock_error(status), "{status} must stay retryable");
         }
+    }
+    /// Image input must never reach freepi's upstream: it answers 403
+    /// `image_input_not_allowed`, so a dispatched request is a guaranteed
+    /// failure that still burns a key attempt.
+    #[tokio::test]
+    async fn image_request_is_rejected_locally_without_touching_upstream() {
+        let (base_url, request_count, server) = spawn_status_server(vec![200]).await;
+        let provider = test_provider(&base_url);
+        let mut request = test_request(false);
+        request.messages[0].content = Some(crate::types::chat::MessageContent::Parts(vec![
+            crate::types::chat::ContentPart(serde_json::json!({
+                "type": "text", "text": "what colour?"
+            })),
+            crate::types::chat::ContentPart(serde_json::json!({
+                "type": "image_url",
+                "image_url": {"url": "data:image/png;base64,AAAA"}
+            })),
+        ]));
+
+        let error = match provider.chat_completion(request).await {
+            Ok(_) => panic!("image input must be rejected"),
+            Err(error) => error,
+        };
+
+        assert_eq!(
+            request_count.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "upstream must not be contacted at all"
+        );
+        server.abort();
+        let response = axum::response::IntoResponse::into_response(error);
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["error"]["code"], "images_not_supported");
+    }
+
+    #[tokio::test]
+    async fn image_request_is_rejected_locally_on_stream_path_too() {
+        let (base_url, request_count, server) = spawn_status_server(vec![200]).await;
+        let provider = test_provider(&base_url);
+        let mut request = test_request(true);
+        request.messages[0].content = Some(crate::types::chat::MessageContent::Parts(vec![
+            crate::types::chat::ContentPart(serde_json::json!({
+                "type": "image_url",
+                "image_url": {"url": "https://example.com/a.png"}
+            })),
+        ]));
+
+        let error = match provider.chat_completion_stream(request).await {
+            Ok(_) => panic!("image input must be rejected before opening a stream"),
+            Err(error) => error,
+        };
+        assert_eq!(request_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+        server.abort();
+        assert_eq!(error.http_status(), Some(400));
+    }
+
+    /// The capability sits on the provider, and the default must stay permissive
+    /// so every other provider keeps forwarding images verbatim.
+    #[tokio::test]
+    async fn freepi_declares_it_does_not_accept_images() {
+        let provider = test_provider("http://127.0.0.1:1");
+        assert!(!provider.accepts_images());
     }
 }

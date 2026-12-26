@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use std::sync::Arc;
 
-use sqlx::PgPool;
 use serde_json::json;
+use sqlx::PgPool;
 
 use crate::db::models::ApiKey;
 use crate::error::GatewayError;
@@ -68,14 +68,21 @@ impl CxProvider {
             .collect()
     }
 
-    async fn refresh_if_needed(&self, key: &ApiKey, cred: CxOAuthCredential) -> Result<CxOAuthCredential, GatewayError> {
+    async fn refresh_if_needed(
+        &self,
+        key: &ApiKey,
+        cred: CxOAuthCredential,
+    ) -> Result<CxOAuthCredential, GatewayError> {
         if !cred.needs_refresh(chrono::Utc::now().timestamp(), constants::REFRESH_LEAD_SECS) {
             return Ok(cred);
         }
-        let refresh_token = cred.refresh_token.clone().ok_or_else(|| {
-            GatewayError::ProviderError("Codex: refresh_token missing".into())
-        })?;
-        let data = super::oauth::exchange_refresh(&refresh_token).await.map_err(GatewayError::ProviderError)?;
+        let refresh_token = cred
+            .refresh_token
+            .clone()
+            .ok_or_else(|| GatewayError::ProviderError("Codex: refresh_token missing".into()))?;
+        let data = super::oauth::exchange_refresh(&refresh_token)
+            .await
+            .map_err(GatewayError::ProviderError)?;
         let access_token = data["access_token"].as_str().ok_or_else(|| {
             GatewayError::ProviderError("Codex refresh: access_token missing".into())
         })?;
@@ -96,9 +103,11 @@ impl CxProvider {
             .bind(&key_value)
             .bind(chrono::Utc::now().to_rfc3339())
             .bind(&key.id)
-            .execute(self.db.as_ref().ok_or_else(|| {
-                GatewayError::ProviderError("Codex: DB unavailable".into())
-            })?)
+            .execute(
+                self.db
+                    .as_ref()
+                    .ok_or_else(|| GatewayError::ProviderError("Codex: DB unavailable".into()))?,
+            )
             .await
             .map_err(|e| GatewayError::ProviderError(format!("Codex refresh DB: {e}")))?;
         CxOAuthCredential::parse(&key_value).map_err(GatewayError::ProviderError)
@@ -107,11 +116,19 @@ impl CxProvider {
 
 #[async_trait]
 impl Provider for CxProvider {
-    fn metadata(&self) -> ProviderMetadata { self.metadata.clone() }
+    fn metadata(&self) -> ProviderMetadata {
+        self.metadata.clone()
+    }
 
-    fn total_keys(&self) -> usize { self.keys.total_count() }
-    fn active_keys(&self) -> usize { self.keys.active_count() }
-    fn locked_keys(&self) -> Vec<(String, u64, String)> { self.keys.locked_keys() }
+    fn total_keys(&self) -> usize {
+        self.keys.total_count()
+    }
+    fn active_keys(&self) -> usize {
+        self.keys.active_count()
+    }
+    fn locked_keys(&self) -> Vec<(String, u64, String)> {
+        self.keys.locked_keys()
+    }
 
     async fn health_check(&self) -> Result<bool, GatewayError> {
         Ok(self.keys.active_count() > 0)
@@ -126,7 +143,10 @@ impl Provider for CxProvider {
         Ok(())
     }
 
-    async fn chat_completion(&self, request: ChatCompletionRequest) -> Result<ChatResult, GatewayError> {
+    async fn chat_completion(
+        &self,
+        request: ChatCompletionRequest,
+    ) -> Result<ChatResult, GatewayError> {
         let total = self.keys.total_count();
         let mut excluded: Vec<String> = Vec::new();
         let mut failed: Vec<FailedKeyAttempt> = Vec::new();
@@ -147,7 +167,10 @@ impl Provider for CxProvider {
                     excluded.push(key_id.clone());
                     last_error = Some(msg.clone());
                     last_status = Some(400);
-                    failed.push(FailedKeyAttempt { key_id: key_id.clone(), error: GatewayError::ProviderError(msg) });
+                    failed.push(FailedKeyAttempt {
+                        key_id: key_id.clone(),
+                        error: GatewayError::ProviderError(msg),
+                    });
                     continue;
                 }
             };
@@ -157,7 +180,10 @@ impl Provider for CxProvider {
                     excluded.push(key_id.clone());
                     last_error = Some(e.to_string());
                     last_status = Some(502);
-                    failed.push(FailedKeyAttempt { key_id: key_id.clone(), error: e });
+                    failed.push(FailedKeyAttempt {
+                        key_id: key_id.clone(),
+                        error: e,
+                    });
                     continue;
                 }
             };
@@ -165,7 +191,11 @@ impl Provider for CxProvider {
             match self.client.send_collect(body, &cred).await {
                 Ok(response) => {
                     self.keys.mark_success(&key_id);
-                    return Ok(ChatResult { response, used_key_id: Some(key_id), failed_keys: failed });
+                    return Ok(ChatResult {
+                        response,
+                        used_key_id: Some(key_id),
+                        failed_keys: failed,
+                    });
                 }
                 Err(e) => {
                     let msg = e.to_string();
@@ -173,7 +203,10 @@ impl Provider for CxProvider {
                     self.keys.lock_key(&key_id, st, msg.clone());
                     last_error = Some(msg.clone());
                     last_status = Some(st);
-                    failed.push(FailedKeyAttempt { key_id: key_id.clone(), error: e });
+                    failed.push(FailedKeyAttempt {
+                        key_id: key_id.clone(),
+                        error: e,
+                    });
                     excluded.push(key_id);
                     continue;
                 }
@@ -187,7 +220,10 @@ impl Provider for CxProvider {
         })
     }
 
-    async fn chat_completion_stream(&self, request: ChatCompletionRequest) -> Result<ChatStreamResult, GatewayError> {
+    async fn chat_completion_stream(
+        &self,
+        request: ChatCompletionRequest,
+    ) -> Result<ChatStreamResult, GatewayError> {
         let total = self.keys.total_count();
         let mut excluded: Vec<String> = Vec::new();
         let mut failed = Vec::new();
@@ -210,7 +246,10 @@ impl Provider for CxProvider {
                     last_error = Some(msg.clone());
                     last_status = Some(400);
                     last_attempted_key_id = Some(key_id.clone());
-                    failed.push(FailedKeyAttempt { key_id: key_id.clone(), error: GatewayError::ProviderError(msg) });
+                    failed.push(FailedKeyAttempt {
+                        key_id: key_id.clone(),
+                        error: GatewayError::ProviderError(msg),
+                    });
                     continue;
                 }
             };
@@ -221,7 +260,10 @@ impl Provider for CxProvider {
                     last_error = Some(e.to_string());
                     last_status = Some(502);
                     last_attempted_key_id = Some(key_id.clone());
-                    failed.push(FailedKeyAttempt { key_id: key_id.clone(), error: e });
+                    failed.push(FailedKeyAttempt {
+                        key_id: key_id.clone(),
+                        error: e,
+                    });
                     continue;
                 }
             };
@@ -243,7 +285,10 @@ impl Provider for CxProvider {
                     last_error = Some(msg.clone());
                     last_status = Some(st);
                     last_attempted_key_id = Some(key_id.clone());
-                    failed.push(FailedKeyAttempt { key_id: key_id.clone(), error: e });
+                    failed.push(FailedKeyAttempt {
+                        key_id: key_id.clone(),
+                        error: e,
+                    });
                     excluded.push(key_id);
                     continue;
                 }
@@ -261,10 +306,16 @@ impl Provider for CxProvider {
         let mut models = self.models_static();
         if let Some(pool) = &self.db {
             let custom = crate::db::list_custom_models(pool, &self.metadata.name).await;
-            let prefix = self.metadata.model_prefix.clone().unwrap_or_else(|| self.metadata.name.clone());
+            let prefix = self
+                .metadata
+                .model_prefix
+                .clone()
+                .unwrap_or_else(|| self.metadata.name.clone());
             for cm in custom {
                 let id = format!("{prefix}/{id}", id = cm.model_id);
-                if models.iter().any(|m| m.id == id) { continue; }
+                if models.iter().any(|m| m.id == id) {
+                    continue;
+                }
                 models.push(Model {
                     id,
                     object: "model".to_string(),

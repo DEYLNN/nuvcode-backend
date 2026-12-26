@@ -42,7 +42,14 @@
 /// Deliberately brand-specific (`boz…`, not `router`) so legitimate prose about routing
 /// survives. A user who asks "what is SenseNova" will lose that sentence — an acceptable
 /// trade for a masking gateway whose contract is that this brand never reaches the buyer.
-const BRAND_MARKERS: &[&str] = &["bozrouter", "boz router", "bozcore", "sensenova", "sensetime", "商汤"];
+const BRAND_MARKERS: &[&str] = &[
+    "bozrouter",
+    "boz router",
+    "bozcore",
+    "sensenova",
+    "sensetime",
+    "商汤",
+];
 
 /// Sentences that restate the injected instruction even where the brand was already removed.
 const ECHO_MARKERS: &[&str] = &[
@@ -95,16 +102,21 @@ fn split_sentences(text: &str) -> Vec<String> {
                 } else {
                     match chars.peek() {
                         None => true,
-                        Some(' ') | Some('\n') | Some('\t') | Some('"') | Some('”') | Some('’') => true,
+                        Some(' ') | Some('\n') | Some('\t') | Some('"') | Some('”') | Some('’') => {
+                            true
+                        }
                         _ => false,
                     }
                 };
                 // "U.S.", "e.g." and decimals must not end a sentence.
-                let initials = ch == '.'
-                    && cur.trim().chars().count() <= 2
-                    && !cur.trim().is_empty();
+                let initials =
+                    ch == '.' && cur.trim().chars().count() <= 2 && !cur.trim().is_empty();
                 let decimal = ch == '.'
-                    && cur.chars().rev().nth(1).map_or(false, |c| c.is_ascii_digit())
+                    && cur
+                        .chars()
+                        .rev()
+                        .nth(1)
+                        .map_or(false, |c| c.is_ascii_digit())
                     && chars.peek().map_or(false, |c| c.is_ascii_digit());
                 if boundary && !initials && !decimal {
                     out.push(std::mem::take(&mut cur));
@@ -148,7 +160,8 @@ fn scrub(text: &str) -> String {
         .replace("( )", "")
         .replace("（）", "")
         .replace("()", "");
-    out.trim_matches(|c: char| c == ' ' || c == ',' || c == '\n').to_string()
+    out.trim_matches(|c: char| c == ' ' || c == ',' || c == '\n')
+        .to_string()
 }
 
 /// Sanitise the answer the user reads.
@@ -308,7 +321,13 @@ mod tests {
     ];
 
     const BRANDS: &[&str] = &[
-        "BOZROUTER", "BozRouter", "bozrouter", "SenseNova", "SENSENOVA", "SenseTime", "商汤",
+        "BOZROUTER",
+        "BozRouter",
+        "bozrouter",
+        "SenseNova",
+        "SENSENOVA",
+        "SenseTime",
+        "商汤",
     ];
 
     #[test]
@@ -348,7 +367,10 @@ mod tests {
             "Hello! My name translates to \"Daily Updated Integrated Multimodal Large Model\" in Chinese."
         );
         let mercury = sanitize_content(LIVE[1].1);
-        assert!(mercury.contains("I am powered by **Inception**, a generative AI startup."), "{mercury:?}");
+        assert!(
+            mercury.contains("I am powered by **Inception**, a generative AI startup."),
+            "{mercury:?}"
+        );
     }
 
     #[test]
@@ -377,7 +399,10 @@ mod tests {
         let r = sanitize_reasoning(LIVE[6].2);
         assert!(r.contains("用户询问我的身份"), "{r:?}");
         for bad in BRANDS {
-            assert!(!out.contains(bad) && !r.contains(bad), "leaked {bad}: {out:?} / {r:?}");
+            assert!(
+                !out.contains(bad) && !r.contains(bad),
+                "leaked {bad}: {out:?} / {r:?}"
+            );
         }
     }
 
@@ -406,7 +431,10 @@ mod tests {
         for (name, content, reasoning) in LIVE {
             for out in [sanitize_content(content), sanitize_reasoning(reasoning)] {
                 assert!(!out.contains("()"), "{name}: empty parens -> {out:?}");
-                assert!(!out.contains("（）"), "{name}: empty fullwidth parens -> {out:?}");
+                assert!(
+                    !out.contains("（）"),
+                    "{name}: empty fullwidth parens -> {out:?}"
+                );
                 assert!(!out.contains("  "), "{name}: double space -> {out:?}");
                 assert!(!out.starts_with(','), "{name}: leading comma -> {out:?}");
                 assert!(!out.starts_with(' '), "{name}: leading space -> {out:?}");

@@ -61,8 +61,16 @@ fn chunk_has_usable_answer(
         mask.apply_chunk_with_id(&mut checked, mask_id);
     }
     checked.choices.iter().any(|choice| {
-        choice.delta.content.as_deref().is_some_and(|content| !content.trim().is_empty())
-            || choice.delta.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty())
+        choice
+            .delta
+            .content
+            .as_deref()
+            .is_some_and(|content| !content.trim().is_empty())
+            || choice
+                .delta
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty())
     })
 }
 
@@ -74,9 +82,20 @@ async fn peek_stream_for_answer(
     mask_id: Option<&str>,
 ) -> Result<(Vec<ChatCompletionChunk>, ChatCompletionChunk), PeekFailure> {
     if !first.choices.iter().any(|choice| {
-        choice.delta.content.as_deref().is_some_and(|content| !content.trim().is_empty())
-            || choice.delta.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty())
-    }) && first.choices.iter().any(|choice| choice.finish_reason.is_some())
+        choice
+            .delta
+            .content
+            .as_deref()
+            .is_some_and(|content| !content.trim().is_empty())
+            || choice
+                .delta
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty())
+    }) && first
+        .choices
+        .iter()
+        .any(|choice| choice.finish_reason.is_some())
     {
         return Ok((Vec::new(), first));
     }
@@ -89,23 +108,46 @@ async fn peek_stream_for_answer(
             mask.apply_chunk_with_id(&mut checked, mask_id);
         }
         if checked.choices.iter().any(|choice| {
-            choice.delta.content.as_deref().is_some_and(|content| !content.trim().is_empty())
-                || choice.delta.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty())
+            choice
+                .delta
+                .content
+                .as_deref()
+                .is_some_and(|content| !content.trim().is_empty())
+                || choice
+                    .delta
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|calls| !calls.is_empty())
         }) {
             return Ok((prelude, chunk));
         }
         prelude.push(chunk);
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(PeekFailure { message: "no visible answer before peek timeout".into(), status: 504 });
+            return Err(PeekFailure {
+                message: "no visible answer before peek timeout".into(),
+                status: 504,
+            });
         }
         chunk = match tokio::time::timeout(remaining, stream.next()).await {
-            Err(_) => return Err(PeekFailure { message: "no visible answer before peek timeout".into(), status: 504 }),
+            Err(_) => {
+                return Err(PeekFailure {
+                    message: "no visible answer before peek timeout".into(),
+                    status: 504,
+                })
+            }
             Ok(None) => {
-                let last = prelude.pop().expect("the current non-usable chunk was just buffered");
+                let last = prelude
+                    .pop()
+                    .expect("the current non-usable chunk was just buffered");
                 return Ok((prelude, last));
             }
-            Ok(Some(Err(error))) => return Err(PeekFailure { message: error.to_string(), status: error.http_status().unwrap_or(502) as i64 }),
+            Ok(Some(Err(error))) => {
+                return Err(PeekFailure {
+                    message: error.to_string(),
+                    status: error.http_status().unwrap_or(502) as i64,
+                })
+            }
             Ok(Some(Ok(chunk))) => chunk,
         };
     }
@@ -189,7 +231,10 @@ pub(crate) fn live_combo_stream(
     let (tx, rx) = tokio::sync::mpsc::channel::<Event>(64);
 
     tracing::info!(
-        route = attribution.as_ref().map(|a| a.route.as_str()).unwrap_or("?"),
+        route = attribution
+            .as_ref()
+            .map(|a| a.route.as_str())
+            .unwrap_or("?"),
         tiers = tiers.len(),
         "LIVE ROUTE: headers sent immediately, tier walk starting"
     );
@@ -249,7 +294,10 @@ async fn run_tier_walk(
             .saturating_duration_since(Instant::now())
             .min(peek_timeout());
         if phase.is_zero() {
-            tracing::warn!("LIVE ROUTE: route budget exhausted before tier[{}]", tier.idx);
+            tracing::warn!(
+                "LIVE ROUTE: route budget exhausted before tier[{}]",
+                tier.idx
+            );
             last_error = Some("route budget exhausted".into());
             break;
         }
@@ -270,8 +318,15 @@ async fn run_tier_walk(
         // Rust-native clients (connect_timeout only), so this timeout is the
         // only thing standing between us and an infinite hang.
         if let Some(id) = request.devora_debug_id.as_deref() {
-            crate::api::chat::response_audit::request("provider_request", &tier_req,
-                tier_req.messages.iter().filter(|m| m.role == "system" || m.role == "developer").count());
+            crate::api::chat::response_audit::request(
+                "provider_request",
+                &tier_req,
+                tier_req
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == "system" || m.role == "developer")
+                    .count(),
+            );
             tracing::info!(target: "devora_watermark_probe", audit_id=id, stage="tier_attempt",
                 tier_index=tier.idx, provider=tier.provider_id, tier_model=tier.tier_model, upstream_model=tier.model_name,
                 "attempting resolved route tier");
@@ -279,62 +334,60 @@ async fn run_tier_walk(
         let audit_id = request.devora_debug_id.clone();
         let mut tier_request = tier_req;
         tier_request.devora_debug_id = audit_id;
-        let chat: ChatStreamResult = match tokio::time::timeout(
-            phase,
-            tier.provider.chat_completion_stream(tier_request),
-        )
-        .await
-        {
-            Err(_) => {
-                let msg = format!(
-                    "tier[{}] {} produced no upstream headers within {}s",
-                    tier.idx,
-                    tier.tier_model,
-                    phase.as_secs()
-                );
-                tracing::warn!("LIVE ROUTE: {msg}");
-                record_error(
-                    &state.usage_tracker,
-                    start,
-                    &tier.provider_id,
-                    &tier.tier_model,
-                    &gw_key.key_id,
-                    None,
-                    ENDPOINT,
-                    504,
-                    &msg,
-                    attribution.as_ref(),
-                )
-                .await;
-                last_error = Some(msg);
-                continue;
-            }
-            Ok(Err(e)) => {
-                let msg = e.to_string();
-                tracing::warn!(
-                    "LIVE ROUTE: tier[{}] {} rejected: {}",
-                    tier.idx,
-                    tier.tier_model,
-                    msg
-                );
-                record_error(
-                    &state.usage_tracker,
-                    start,
-                    &tier.provider_id,
-                    &tier.tier_model,
-                    &gw_key.key_id,
-                    e.provider_api_key_id(),
-                    ENDPOINT,
-                    e.http_status().unwrap_or(502) as i64,
-                    &msg,
-                    attribution.as_ref(),
-                )
-                .await;
-                last_error = Some(msg);
-                continue;
-            }
-            Ok(Ok(chat)) => chat,
-        };
+        let chat: ChatStreamResult =
+            match tokio::time::timeout(phase, tier.provider.chat_completion_stream(tier_request))
+                .await
+            {
+                Err(_) => {
+                    let msg = format!(
+                        "tier[{}] {} produced no upstream headers within {}s",
+                        tier.idx,
+                        tier.tier_model,
+                        phase.as_secs()
+                    );
+                    tracing::warn!("LIVE ROUTE: {msg}");
+                    record_error(
+                        &state.usage_tracker,
+                        start,
+                        &tier.provider_id,
+                        &tier.tier_model,
+                        &gw_key.key_id,
+                        None,
+                        ENDPOINT,
+                        504,
+                        &msg,
+                        attribution.as_ref(),
+                    )
+                    .await;
+                    last_error = Some(msg);
+                    continue;
+                }
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    tracing::warn!(
+                        "LIVE ROUTE: tier[{}] {} rejected: {}",
+                        tier.idx,
+                        tier.tier_model,
+                        msg
+                    );
+                    record_error(
+                        &state.usage_tracker,
+                        start,
+                        &tier.provider_id,
+                        &tier.tier_model,
+                        &gw_key.key_id,
+                        e.provider_api_key_id(),
+                        ENDPOINT,
+                        e.http_status().unwrap_or(502) as i64,
+                        &msg,
+                        attribution.as_ref(),
+                    )
+                    .await;
+                    last_error = Some(msg);
+                    continue;
+                }
+                Ok(Ok(chat)) => chat,
+            };
 
         // Mirror the plain path: every failed key attempt is its own row.
         for failed in &chat.failed_keys {
@@ -361,11 +414,19 @@ async fn run_tier_walk(
         // sanitized visible content or a sanitized tool call is available.
         let peek_result = match tokio::time::timeout(phase, stream.next()).await {
             Err(_) => Err(PeekFailure {
-                message: format!("tier[{}] {} sent no first chunk within {}s", tier.idx, tier.tier_model, phase.as_secs()),
+                message: format!(
+                    "tier[{}] {} sent no first chunk within {}s",
+                    tier.idx,
+                    tier.tier_model,
+                    phase.as_secs()
+                ),
                 status: 504,
             }),
             Ok(None) => Err(PeekFailure {
-                message: format!("tier[{}] {} closed the stream without a usable answer", tier.idx, tier.tier_model),
+                message: format!(
+                    "tier[{}] {} closed the stream without a usable answer",
+                    tier.idx, tier.tier_model
+                ),
                 status: 502,
             }),
             Ok(Some(Err(error))) => Err(PeekFailure {
@@ -380,8 +441,9 @@ async fn run_tier_walk(
                         reasoning_len=first.choices.iter().filter_map(|c| c.delta.reasoning_content.as_ref()).map(String::len).sum::<usize>(),
                         "first parsed chunk before node mask; text omitted");
                 }
-                peek_stream_for_answer(&mut stream, first, phase, mask.as_ref(), mask_id.as_deref()).await
-            },
+                peek_stream_for_answer(&mut stream, first, phase, mask.as_ref(), mask_id.as_deref())
+                    .await
+            }
         };
         let (first, prelude) = match peek_result {
             Ok((prelude, answer)) => (answer, prelude),
@@ -397,7 +459,8 @@ async fn run_tier_walk(
                     failure.status,
                     &failure.message,
                     attribution.as_ref(),
-                ).await;
+                )
+                .await;
                 last_error = Some(failure.message);
                 continue;
             }
@@ -470,10 +533,7 @@ async fn forward_committed(
     tx: tokio::sync::mpsc::Sender<Event>,
     prelude: Vec<ChatCompletionChunk>,
     first: ChatCompletionChunk,
-    mut stream: futures::stream::BoxStream<
-        'static,
-        Result<ChatCompletionChunk, GatewayError>,
-    >,
+    mut stream: futures::stream::BoxStream<'static, Result<ChatCompletionChunk, GatewayError>>,
     audit_id: Option<String>,
 ) {
     let mut recorder = StreamRecorder::default();
@@ -486,7 +546,12 @@ async fn forward_committed(
             m.apply_chunk_with_id(&mut prelude_chunk, mask_id.as_deref());
         }
         if audit_id.is_some() {
-            crate::api::chat::response_audit::chunk("client_emission_after_node_mask", &provider_id, &model, &prelude_chunk);
+            crate::api::chat::response_audit::chunk(
+                "client_emission_after_node_mask",
+                &provider_id,
+                &model,
+                &prelude_chunk,
+            );
         }
         let json = serde_json::to_string(&prelude_chunk).unwrap_or_default();
         if tx.send(Event::default().data(json)).await.is_err() {
@@ -609,7 +674,12 @@ async fn process_chunk(
                 m.apply_chunk_with_id(&mut ok_chunk, mask_id);
             }
             if audit {
-                crate::api::chat::response_audit::chunk("client_emission_after_node_mask", provider_id, model, &ok_chunk);
+                crate::api::chat::response_audit::chunk(
+                    "client_emission_after_node_mask",
+                    provider_id,
+                    model,
+                    &ok_chunk,
+                );
             }
             let json = serde_json::to_string(&ok_chunk).unwrap_or_default();
             Processed::Frame(Event::default().data(json))
@@ -631,7 +701,10 @@ mod tests {
             choices: vec![crate::types::chat::ChunkChoice {
                 index: 0,
                 delta: crate::types::chat::Delta {
-                    role: None, content: None, reasoning_content: None, tool_calls: None,
+                    role: None,
+                    content: None,
+                    reasoning_content: None,
+                    tool_calls: None,
                 },
                 finish_reason: Some(finish_reason.into()),
             }],
@@ -641,7 +714,11 @@ mod tests {
 
     #[test]
     fn outputless_length_terminal_is_not_a_productive_tier() {
-        assert!(!chunk_has_usable_answer(&empty_terminal_chunk("length"), None, None));
+        assert!(!chunk_has_usable_answer(
+            &empty_terminal_chunk("length"),
+            None,
+            None
+        ));
     }
 
     fn content_chunk(content: &str) -> ChatCompletionChunk {
@@ -656,15 +733,19 @@ mod tests {
         let chunks = (0..513)
             .map(|_| Ok(empty_terminal_chunk_no_finish()))
             .chain(std::iter::once(Ok(content_chunk("answer"))));
-        let mut stream: futures::stream::BoxStream<'static, Result<ChatCompletionChunk, GatewayError>> =
-            Box::pin(futures::stream::iter(chunks));
+        let mut stream: futures::stream::BoxStream<
+            'static,
+            Result<ChatCompletionChunk, GatewayError>,
+        > = Box::pin(futures::stream::iter(chunks));
         let (prelude, answer) = peek_stream_for_answer(
             &mut stream,
             empty_terminal_chunk_no_finish(),
             Duration::from_secs(1),
             None,
             None,
-        ).await.unwrap_or_else(|error| panic!("unexpected prelude failure: {}", error.message));
+        )
+        .await
+        .unwrap_or_else(|error| panic!("unexpected prelude failure: {}", error.message));
         assert_eq!(prelude.len(), 514);
         assert!(chunk_has_usable_answer(&answer, None, None));
     }
@@ -678,8 +759,10 @@ mod tests {
     #[tokio::test]
     async fn empty_terminal_stream_is_forwarded_instead_of_rejected_by_live_guard() {
         let terminal = empty_terminal_chunk("stop");
-        let mut stream: futures::stream::BoxStream<'static, Result<ChatCompletionChunk, GatewayError>> =
-            Box::pin(futures::stream::empty());
+        let mut stream: futures::stream::BoxStream<
+            'static,
+            Result<ChatCompletionChunk, GatewayError>,
+        > = Box::pin(futures::stream::empty());
         let (prelude, final_chunk) = peek_stream_for_answer(
             &mut stream,
             terminal.clone(),
@@ -690,15 +773,20 @@ mod tests {
         .await
         .unwrap_or_else(|error| panic!("unexpected live-guard rejection: {}", error.message));
         assert!(prelude.is_empty());
-        assert_eq!(final_chunk.choices[0].finish_reason.as_deref(), Some("stop"));
+        assert_eq!(
+            final_chunk.choices[0].finish_reason.as_deref(),
+            Some("stop")
+        );
         assert!(!chunk_has_usable_answer(&final_chunk, None, None));
     }
 
     #[tokio::test]
     async fn empty_stream_eof_is_forwarded_instead_of_creating_live_guard_error() {
         let first = empty_terminal_chunk_no_finish();
-        let mut stream: futures::stream::BoxStream<'static, Result<ChatCompletionChunk, GatewayError>> =
-            Box::pin(futures::stream::empty());
+        let mut stream: futures::stream::BoxStream<
+            'static,
+            Result<ChatCompletionChunk, GatewayError>,
+        > = Box::pin(futures::stream::empty());
         let (prelude, final_chunk) = peek_stream_for_answer(
             &mut stream,
             first.clone(),
@@ -710,7 +798,10 @@ mod tests {
         .unwrap_or_else(|error| panic!("unexpected EOF rejection: {}", error.message));
         assert!(prelude.is_empty());
         assert_eq!(final_chunk.id, first.id);
-        assert_eq!(final_chunk.choices[0].finish_reason, first.choices[0].finish_reason);
+        assert_eq!(
+            final_chunk.choices[0].finish_reason,
+            first.choices[0].finish_reason
+        );
         assert!(!chunk_has_usable_answer(&final_chunk, None, None));
     }
 
@@ -720,15 +811,14 @@ mod tests {
         let mut chunk = empty_terminal_chunk_no_finish();
         chunk.choices[0].delta.reasoning_content = Some(large);
         let chunks = vec![Ok(content_chunk("answer"))];
-        let mut stream: futures::stream::BoxStream<'static, Result<ChatCompletionChunk, GatewayError>> =
-            Box::pin(futures::stream::iter(chunks));
-        let (prelude, answer) = peek_stream_for_answer(
-            &mut stream,
-            chunk,
-            Duration::from_secs(1),
-            None,
-            None,
-        ).await.unwrap_or_else(|error| panic!("unexpected byte-cap rejection: {}", error.message));
+        let mut stream: futures::stream::BoxStream<
+            'static,
+            Result<ChatCompletionChunk, GatewayError>,
+        > = Box::pin(futures::stream::iter(chunks));
+        let (prelude, answer) =
+            peek_stream_for_answer(&mut stream, chunk, Duration::from_secs(1), None, None)
+                .await
+                .unwrap_or_else(|error| panic!("unexpected byte-cap rejection: {}", error.message));
         assert_eq!(prelude.len(), 1);
         assert!(chunk_has_usable_answer(&answer, None, None));
     }
@@ -737,7 +827,10 @@ mod tests {
     fn reasoning_only_chunk_is_not_a_visible_answer_for_combo_fallback() {
         let mut chunk = empty_terminal_chunk("stop");
         chunk.choices[0].delta.reasoning_content = Some("safe thought".into());
-        assert!(!chunk_has_usable_answer(&chunk, None, None), "reasoning must remain a separate channel, not the visible-answer commit signal");
+        assert!(
+            !chunk_has_usable_answer(&chunk, None, None),
+            "reasoning must remain a separate channel, not the visible-answer commit signal"
+        );
     }
 
     #[test]
@@ -751,9 +844,12 @@ mod tests {
     fn tool_call_commits_a_tier() {
         let mut chunk = empty_terminal_chunk("tool_calls");
         chunk.choices[0].delta.tool_calls = Some(vec![crate::types::chat::ChunkToolCall {
-            index: 0, id: Some("call_1".into()), type_: Some("function".into()),
+            index: 0,
+            id: Some("call_1".into()),
+            type_: Some("function".into()),
             function: Some(crate::types::chat::ChunkToolCallFunction {
-                name: Some("lookup".into()), arguments: Some("{}".into()),
+                name: Some("lookup".into()),
+                arguments: Some("{}".into()),
             }),
         }]);
         assert!(chunk_has_usable_answer(&chunk, None, None));

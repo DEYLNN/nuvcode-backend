@@ -1,7 +1,7 @@
-use std::sync::Arc;
+use crate::state::AppState;
 use axum::extract::State;
 use axum::Json;
-use crate::state::AppState;
+use std::sync::Arc;
 
 use crate::providers::oauth::commandcode::oauth::{
     self, CallbackRequest, ManualTokenRequest, OAuthStartResponse,
@@ -10,9 +10,7 @@ use crate::providers::oauth::commandcode::oauth::{
 /// Start the browser hand-off OAuth flow.
 /// Returns the studio auth URL with the callback pointing to the server's
 /// public URL.
-pub async fn start(
-    State(state): State<Arc<AppState>>,
-) -> Json<OAuthStartResponse> {
+pub async fn start(State(state): State<Arc<AppState>>) -> Json<OAuthStartResponse> {
     let resp = oauth::start(&state.public_url).await;
     Json(resp)
 }

@@ -1,8 +1,8 @@
-use std::sync::Arc;
+use crate::state::AppState;
 use axum::extract::{Query, State};
 use axum::response::Redirect;
 use axum::Json;
-use crate::state::AppState;
+use std::sync::Arc;
 
 use crate::providers::oauth::codex::oauth::{self, ManualCodeRequest, OAuthStartResponse};
 
@@ -36,7 +36,9 @@ pub async fn manual(
             oauth::save_token(&state, &token)
                 .await
                 .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
-            Ok(Json(serde_json::json!({ "success": true, "message": "Codex OAuth connected" })))
+            Ok(Json(
+                serde_json::json!({ "success": true, "message": "Codex OAuth connected" }),
+            ))
         }
         Err(e) => Ok(Json(serde_json::json!({ "success": false, "error": e }))),
     }

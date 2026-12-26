@@ -5,8 +5,8 @@ use axum::response::{IntoResponse, Response};
 
 use crate::error::err_response;
 use crate::state::AppState;
+use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
 use std::sync::Arc;
-use jsonwebtoken::{decode, DecodingKey, Validation, Algorithm};
 
 /// Stored in request extensions by auth middleware for downstream handlers.
 #[derive(Clone)]
@@ -41,7 +41,10 @@ pub async fn auth_middleware(
             return next.run(request).await;
         }
 
-        let admin_password_set = state.config.auth.admin_password
+        let admin_password_set = state
+            .config
+            .auth
+            .admin_password
             .as_ref()
             .map_or(false, |p| !p.is_empty());
 
@@ -50,7 +53,11 @@ pub async fn auth_middleware(
             return next.run(request).await;
         }
 
-        let jwt_secret = state.config.auth.jwt_secret.clone()
+        let jwt_secret = state
+            .config
+            .auth
+            .jwt_secret
+            .clone()
             .unwrap_or_else(|| "default-dev-secret-change-in-prod".into());
 
         let auth_header = request
@@ -73,7 +80,7 @@ pub async fn auth_middleware(
         ) {
             Ok(_) => next.run(request).await,
             Err(_) => unauthorized_response("invalid_token", "Admin token invalid or expired"),
-        }
+        };
     }
 
     // === Public paths (bypass completely) ===
@@ -99,16 +106,15 @@ pub async fn auth_middleware(
         }
     };
 
-    let key_id_opt: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM gateway_keys WHERE key_value = $1"
-    )
-    .bind(key_value)
-    .fetch_optional(&state.db)
-    .await
-    .unwrap_or(None);
+    let key_id_opt: Option<String> =
+        sqlx::query_scalar("SELECT id FROM gateway_keys WHERE key_value = $1")
+            .bind(key_value)
+            .fetch_optional(&state.db)
+            .await
+            .unwrap_or(None);
 
     let valid: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM gateway_keys WHERE key_value = $1 AND is_active = true)"
+        "SELECT EXISTS(SELECT 1 FROM gateway_keys WHERE key_value = $1 AND is_active = true)",
     )
     .bind(key_value)
     .fetch_one(&state.db)
@@ -126,7 +132,7 @@ pub async fn auth_middleware(
 
     if let Some(kid) = &key_id_opt {
         let row = sqlx::query_as::<_, (String, String)>(
-            "SELECT access_type, allowed_models FROM gateway_keys WHERE id = $1"
+            "SELECT access_type, allowed_models FROM gateway_keys WHERE id = $1",
         )
         .bind(kid)
         .fetch_optional(&state.db)

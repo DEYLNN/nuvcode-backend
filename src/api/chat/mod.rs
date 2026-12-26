@@ -29,6 +29,14 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+/// Whether any message in the request carries an image content part.
+fn request_has_images(request: &crate::types::chat::ChatCompletionRequest) -> bool {
+    request
+        .messages
+        .iter()
+        .any(|m| m.content.as_ref().map(|c| c.has_images()).unwrap_or(false))
+}
+
 async fn chat_completions(
     State(state): State<Arc<AppState>>,
     Extension(gw_key): Extension<GatewayKeyInfo>,
@@ -187,6 +195,23 @@ async fn chat_completions(
         model,
         provider_id
     );
+
+    // ── Local image gate ──
+    // Provider-level capability, not per-model metadata: a provider whose
+    // upstream always rejects images declares `accepts_images() == false` and we
+    // fail fast with a 400 here, before any key is picked or an upstream request
+    // is made. Providers that accept images (the default) forward them untouched
+    // and let the model answer or reject.
+    if !provider.accepts_images() && request_has_images(&request) {
+        tracing::warn!(
+            "CHAT: image input rejected locally provider={} model={} (upstream does not accept images)",
+            provider_id,
+            model
+        );
+        return Err(GatewayError::ImagesNotSupported {
+            model: model.clone(),
+        });
+    }
 
     // ── Prepare request ──
 

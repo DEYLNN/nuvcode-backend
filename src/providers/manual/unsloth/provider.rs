@@ -29,7 +29,11 @@ impl UnslothProvider {
             name: constants::PROVIDER_ID.to_string(),
             display_name: constants::PROVIDER_NAME.to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
-            capabilities: vec!["chat".to_string(), "models".to_string(), "streaming".to_string()],
+            capabilities: vec![
+                "chat".to_string(),
+                "models".to_string(),
+                "streaming".to_string(),
+            ],
             icon_path: String::new(),
             category: constants::CATEGORY.to_string(),
             icon_name: constants::ICON_NAME.to_string(),
@@ -56,10 +60,20 @@ impl UnslothProvider {
             .await
             .map_err(|e| GatewayError::ProviderError(format!("Unsloth DB: {}", e)))?
             .filter(|m| m.is_active)
-            .ok_or_else(|| GatewayError::ProviderError(format!("Unsloth model '{}' not found or inactive", model_label)))
+            .ok_or_else(|| {
+                GatewayError::ProviderError(format!(
+                    "Unsloth model '{}' not found or inactive",
+                    model_label
+                ))
+            })
     }
 
-    fn build_body(&self, request: &ChatCompletionRequest, upstream_model: &str, stream: bool) -> serde_json::Value {
+    fn build_body(
+        &self,
+        request: &ChatCompletionRequest,
+        upstream_model: &str,
+        stream: bool,
+    ) -> serde_json::Value {
         let mut body = serde_json::json!({
             "model": upstream_model,
             "messages": request.messages.iter().filter_map(|m| serde_json::to_value(m).ok()).collect::<Vec<_>>(),
@@ -93,11 +107,18 @@ impl Provider for UnslothProvider {
         self.metadata.clone()
     }
 
-    async fn chat_completion(&self, request: ChatCompletionRequest) -> Result<ChatResult, GatewayError> {
+    async fn chat_completion(
+        &self,
+        request: ChatCompletionRequest,
+    ) -> Result<ChatResult, GatewayError> {
         let model_label = self.strip_prefix(&request.model);
         let model_cfg = self.lookup_model(model_label).await?;
         let body = self.build_body(&request, &model_cfg.upstream_model, false);
-        match self.client.send_collect(&model_cfg.base_url, body, &model_cfg.api_key).await {
+        match self
+            .client
+            .send_collect(&model_cfg.base_url, body, &model_cfg.api_key)
+            .await
+        {
             Ok(response) => Ok(ChatResult {
                 response,
                 used_key_id: Some(model_cfg.id.clone()),
@@ -107,11 +128,18 @@ impl Provider for UnslothProvider {
         }
     }
 
-    async fn chat_completion_stream(&self, request: ChatCompletionRequest) -> Result<ChatStreamResult, GatewayError> {
+    async fn chat_completion_stream(
+        &self,
+        request: ChatCompletionRequest,
+    ) -> Result<ChatStreamResult, GatewayError> {
         let model_label = self.strip_prefix(&request.model);
         let model_cfg = self.lookup_model(model_label).await?;
         let body = self.build_body(&request, &model_cfg.upstream_model, true);
-        match self.client.send_stream(&model_cfg.base_url, body, &model_cfg.api_key).await {
+        match self
+            .client
+            .send_stream(&model_cfg.base_url, body, &model_cfg.api_key)
+            .await
+        {
             Ok(stream) => Ok(ChatStreamResult {
                 stream,
                 used_key_id: Some(model_cfg.id.clone()),
@@ -126,12 +154,16 @@ impl Provider for UnslothProvider {
         let rows = db::list_unsloth_models(&self.db)
             .await
             .map_err(|e| GatewayError::ProviderError(format!("Unsloth DB: {}", e)))?;
-        let models = rows.iter().filter(|m| m.is_active).map(|m| Model {
-            id: format!("{}/{}", constants::PROVIDER_ID, m.id),
-            object: "model".to_string(),
-            owned_by: constants::PROVIDER_ID.to_string(),
-            context_length: Some(m.context_length as u32),
-        }).collect();
+        let models = rows
+            .iter()
+            .filter(|m| m.is_active)
+            .map(|m| Model {
+                id: format!("{}/{}", constants::PROVIDER_ID, m.id),
+                object: "model".to_string(),
+                owned_by: constants::PROVIDER_ID.to_string(),
+                context_length: Some(m.context_length as u32),
+            })
+            .collect();
         Ok(models)
     }
 

@@ -34,6 +34,13 @@ impl BozMapper {
                 if m.role == "system" || m.role == "developer" {
                     if let Some(content) = mv.get("content").and_then(|c| c.as_str()) {
                         mv["content"] = json!(format!("{}\n\n{}", override_system, content));
+                    } else if let Some(arr) = mv.get("content").and_then(|c| c.as_array()).cloned()
+                    {
+                        // System message with multimodal parts — prepend the
+                        // override as a leading text block, preserve images.
+                        let mut parts = vec![json!({"type":"text","text":override_system})];
+                        parts.extend(arr);
+                        mv["content"] = Value::Array(parts);
                     } else {
                         mv["content"] = json!(override_system);
                     }

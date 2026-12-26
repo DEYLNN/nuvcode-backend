@@ -9,7 +9,9 @@
 //! calls in one turn) keep their tool_call.id + name attached to the right
 //! chunk_index, matching the OpenAI Chat Completions streaming convention.
 
-use crate::types::chat::{ChunkChoice, ChatCompletionChunk, ChunkToolCall, ChunkToolCallFunction, Delta};
+use crate::types::chat::{
+    ChatCompletionChunk, ChunkChoice, ChunkToolCall, ChunkToolCallFunction, Delta,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -66,13 +68,7 @@ impl ResponsesStreamParser {
             "response.reasoning_summary_text.delta" => {
                 if let Some(delta) = event.get("delta").and_then(|v| v.as_str()) {
                     if !delta.is_empty() {
-                        out.push(text_chunk(
-                            model,
-                            ts,
-                            None,
-                            Some(delta.to_string()),
-                            None,
-                        ));
+                        out.push(text_chunk(model, ts, None, Some(delta.to_string()), None));
                     }
                 }
             }
@@ -121,7 +117,11 @@ impl ResponsesStreamParser {
                                 chunk_index,
                                 Some(id),
                                 Some(name),
-                                if inline_args.is_empty() { None } else { Some(inline_args) },
+                                if inline_args.is_empty() {
+                                    None
+                                } else {
+                                    Some(inline_args)
+                                },
                             ));
                         }
                         Some("reasoning") => {
@@ -167,13 +167,9 @@ impl ResponsesStreamParser {
                     .map(|s| s.arguments_started)
                     .unwrap_or(false);
                 if !already_streamed {
-                    if let Some(arguments) =
-                        event.get("arguments").and_then(|v| v.as_str())
-                    {
+                    if let Some(arguments) = event.get("arguments").and_then(|v| v.as_str()) {
                         if !arguments.is_empty() {
-                            if let Some(state) =
-                                self.tool_state.get(&output_index).cloned()
-                            {
+                            if let Some(state) = self.tool_state.get(&output_index).cloned() {
                                 out.push(tool_call_chunk(
                                     model,
                                     ts,
@@ -191,9 +187,7 @@ impl ResponsesStreamParser {
             // knows to execute the tool.
             "response.output_item.done" => {
                 if let Some(item) = event.get("item") {
-                    if item.get("type").and_then(|v| v.as_str())
-                        == Some("function_call")
-                    {
+                    if item.get("type").and_then(|v| v.as_str()) == Some("function_call") {
                         self.has_tool_call_finish = true;
                         out.push(finish_chunk(model, ts, Some("tool_calls")));
                     }
@@ -260,7 +254,11 @@ fn tool_call_chunk(
     name: Option<String>,
     arguments: Option<String>,
 ) -> ChatCompletionChunk {
-    let type_ = if id.is_some() { Some("function".to_string()) } else { None };
+    let type_ = if id.is_some() {
+        Some("function".to_string())
+    } else {
+        None
+    };
     ChatCompletionChunk {
         id: chunk_id(),
         object: "chat.completion.chunk".to_string(),
@@ -290,12 +288,18 @@ fn finish_chunk(model: &str, ts: u64, finish: Option<&str>) -> ChatCompletionChu
 }
 
 fn usage_chunk(model: &str, ts: u64, usage: Value) -> ChatCompletionChunk {
-    let prompt = usage.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let prompt = usage
+        .get("prompt_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
     let completion = usage
         .get("completion_tokens")
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as u32;
-    let total = usage.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let total = usage
+        .get("total_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
     ChatCompletionChunk {
         id: chunk_id(),
         object: "chat.completion.chunk".to_string(),
@@ -313,8 +317,14 @@ fn usage_chunk(model: &str, ts: u64, usage: Value) -> ChatCompletionChunk {
 /// Parse Responses API `response.completed` → OpenAI Chat Completions `usage`.
 fn parse_usage(event: &Value) -> Option<Value> {
     let usage = event.get("response")?.get("usage")?;
-    let input = usage.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-    let output = usage.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+    let input = usage
+        .get("input_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let output = usage
+        .get("output_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
     let total = usage
         .get("total_tokens")
         .and_then(|v| v.as_u64())
@@ -337,7 +347,10 @@ fn parse_usage(event: &Value) -> Option<Value> {
 }
 
 fn chunk_id() -> String {
-    format!("chatcmpl-cx-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0))
+    format!(
+        "chatcmpl-cx-{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    )
 }
 
 fn now_secs_u64() -> u64 {

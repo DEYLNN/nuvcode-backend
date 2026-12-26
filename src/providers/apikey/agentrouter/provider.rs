@@ -67,7 +67,9 @@ impl AgrProvider {
 
     fn is_responses_model(&self, request: &ChatCompletionRequest) -> bool {
         let model_name = request.model.strip_prefix("agr/").unwrap_or(&request.model);
-        constants::RESPONSES_ONLY_MODELS.iter().any(|m| *m == model_name)
+        constants::RESPONSES_ONLY_MODELS
+            .iter()
+            .any(|m| *m == model_name)
     }
 
     fn build_body(&self, request: &ChatCompletionRequest, stream: bool) -> serde_json::Value {
@@ -76,7 +78,7 @@ impl AgrProvider {
         if self.is_responses_model(request) {
             let mut body = serde_json::json!({
                 "model": model_name,
-                "input": request.messages.iter().filter_map(|m| serde_json::to_value(m).ok()).collect::<Vec<_>>(),
+                "input": request.messages.iter().map(responses_input_item).collect::<Vec<_>>(),
                 "stream": stream,
                 "max_output_tokens": request.max_tokens.unwrap_or(2048),
             });
@@ -116,6 +118,50 @@ impl AgrProvider {
         }
         body
     }
+}
+
+/// Convert one Chat Completions message into a Responses API `input` item.
+///
+/// Text-only messages keep the Chat-Completions-shaped `{role, content: "..."}`
+/// object (byte-identical to the previous behavior). Messages that carry
+/// `image_url` parts are converted to a typed message item whose content is a
+/// list of `input_text` / `input_image` entries (Responses API `input_image`
+/// takes a plain string `image_url`).
+fn responses_input_item(m: &crate::types::chat::Message) -> serde_json::Value {
+    use crate::types::chat::MessageContent;
+    if let Some(MessageContent::Parts(parts)) = m.content.as_ref() {
+        if parts.iter().any(|p| p.is_image()) {
+            let role = if m.role == "assistant" {
+                "assistant"
+            } else {
+                &m.role
+            };
+            let content: Vec<serde_json::Value> = parts
+                .iter()
+                .filter_map(|p| match p.kind() {
+                    "text" => {
+                        let ty = if m.role == "assistant" {
+                            "output_text"
+                        } else {
+                            "input_text"
+                        };
+                        p.text()
+                            .map(|t| serde_json::json!({ "type": ty, "text": t }))
+                    }
+                    "image_url" => p
+                        .image_url()
+                        .map(|u| serde_json::json!({ "type": "input_image", "image_url": u })),
+                    _ => None,
+                })
+                .collect();
+            return serde_json::json!({
+                "type": "message",
+                "role": role,
+                "content": content,
+            });
+        }
+    }
+    serde_json::to_value(m).unwrap_or(serde_json::Value::Null)
 }
 
 #[async_trait]
@@ -285,5 +331,45 @@ impl Provider for AgrProvider {
     }
     fn active_keys(&self) -> usize {
         self.keys.active_count()
+    }
+}
+
+#[cfg(test)]
+mod vision_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn image_message_converted_to_responses_message_item() {
+        let m: crate::types::chat::Message = serde_json::from_value(json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "see"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+            ]
+        }))
+        .unwrap();
+        let item = responses_input_item(&m);
+        assert_eq!(
+            item,
+            json!({
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "see"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn text_only_message_keeps_chat_shaped_object() {
+        let m: crate::types::chat::Message =
+            serde_json::from_value(json!({"role": "user", "content": "hello"})).unwrap();
+        let item = responses_input_item(&m);
+        assert_eq!(item["role"], json!("user"));
+        assert_eq!(item["content"], json!("hello"));
+        assert!(item.get("type").is_none());
     }
 }

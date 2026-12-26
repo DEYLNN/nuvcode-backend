@@ -166,10 +166,18 @@ impl OcfClient {
 
         let content =
             thinking_filter::strip_thinking_tags_const(&content, constants::THINKING_TAGS);
-        let content = if content.is_empty() { None } else { Some(content) };
+        let content = if content.is_empty() {
+            None
+        } else {
+            Some(content)
+        };
 
         Ok(ChatCompletionResponse {
-            id: if id.is_empty() { "ocf-unknown".to_string() } else { id },
+            id: if id.is_empty() {
+                "ocf-unknown".to_string()
+            } else {
+                id
+            },
             object: "chat.completion".to_string(),
             created: chrono::Utc::now().timestamp() as u64,
             model,
@@ -177,7 +185,7 @@ impl OcfClient {
                 index: 0,
                 message: Message {
                     role: "assistant".to_string(),
-                    content,
+                    content: content.map(Into::into),
                     tool_calls,
                     tool_call_id: None,
                     name: None,
@@ -318,14 +326,12 @@ impl OcfClient {
         // The final chunk (choices empty) sets usage, then we yield it separately.
         if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
             let new_usage = Usage {
-                prompt_tokens: u.get("prompt_tokens").and_then(|n| n.as_u64()).unwrap_or(0)
-                    as u32,
+                prompt_tokens: u.get("prompt_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
                 completion_tokens: u
                     .get("completion_tokens")
                     .and_then(|n| n.as_u64())
                     .unwrap_or(0) as u32,
-                total_tokens: u.get("total_tokens").and_then(|n| n.as_u64()).unwrap_or(0)
-                    as u32,
+                total_tokens: u.get("total_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
             };
             // Only overwrite if new usage has real values (non-zero)
             if new_usage.total_tokens > 0 || usage.is_none() {
@@ -387,10 +393,14 @@ fn base62_14() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64;
-    let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let mut state = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
     (0..14)
         .map(|_| {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let idx = ((state >> 33) as usize) % BASE62.len();
             BASE62[idx] as char
         })

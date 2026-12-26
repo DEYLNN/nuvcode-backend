@@ -25,6 +25,11 @@ pub enum GatewayError {
     #[error("Empty messages array — at least one message required")]
     EmptyMessages,
 
+    #[error(
+        "Model `{model}` does not accept image input — send text only, or use a vision-capable model"
+    )]
+    ImagesNotSupported { model: String },
+
     // ---- 401 (Auth) ----
     #[error("Missing or invalid `Authorization` header. Send `Authorization: Bearer *** <key>` header.")]
     MissingAuthHeader,
@@ -78,6 +83,11 @@ impl GatewayError {
             Self::MissingField(_) => (StatusCode::BAD_REQUEST, "invalid_request_error", "missing_required_field"),
             Self::InvalidJsonBody(_) => (StatusCode::BAD_REQUEST, "invalid_request_error", "invalid_request_body"),
             Self::EmptyMessages => (StatusCode::BAD_REQUEST, "invalid_request_error", "empty_messages"),
+            Self::ImagesNotSupported { .. } => (
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "images_not_supported",
+            ),
 
             // 401
             Self::MissingAuthHeader => (StatusCode::UNAUTHORIZED, "authentication_error", "missing_authorization"),
@@ -136,7 +146,11 @@ impl GatewayError {
             Self::AllKeysRateLimited(_) => Some(429),
             Self::TokenLimitExceeded { .. } => Some(429),
             Self::AllKeysBusy(_) => Some(503),
-            Self::InvalidModelFormat(_) | Self::MissingField(_) | Self::InvalidJsonBody(_) | Self::EmptyMessages => Some(400),
+            Self::InvalidModelFormat(_)
+            | Self::MissingField(_)
+            | Self::InvalidJsonBody(_)
+            | Self::EmptyMessages
+            | Self::ImagesNotSupported { .. } => Some(400),
             Self::MissingAuthHeader | Self::InvalidApiKey => Some(401),
             Self::ProviderDisabled(_) => Some(403),
             Self::ProviderNotFound(_) | Self::ModelNotFound { .. } => Some(404),
@@ -171,6 +185,7 @@ impl IntoResponse for GatewayError {
             Self::MissingField(name) => Some(name.clone()),
             Self::InvalidModelFormat(m) => Some(format!("model=\"{}\"", m)),
             Self::ModelNotFound { model, .. } => Some(format!("model=\"{}\"", model)),
+            Self::ImagesNotSupported { model } => Some(format!("model=\"{}\"", model)),
             _ => None,
         };
 
@@ -342,6 +357,19 @@ mod tests {
         assert_eq!(s, StatusCode::BAD_REQUEST);
         assert_eq!(t, "invalid_request_error");
         assert_eq!(c, "invalid_model_format");
+    }
+
+    #[test]
+    fn images_not_supported_is_400_with_dedicated_code() {
+        let e = GatewayError::ImagesNotSupported {
+            model: "frp/glm-5.3-flash".into(),
+        };
+        let (s, t, c) = e.parts();
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(t, "invalid_request_error");
+        assert_eq!(c, "images_not_supported");
+        // Usage logging reads http_status independently of into_response.
+        assert_eq!(e.http_status(), Some(400));
     }
 
     #[test]

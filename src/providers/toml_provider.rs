@@ -74,8 +74,8 @@ pub struct QuirksDef {
     pub string_tool_result: Option<bool>,
 }
 
-use crate::engine::openai_compat::config::{OpenAIConfig, ModelDef as EngineModelDef};
 use crate::engine::anthropic_compat::config::{AnthropicConfig, ModelDef as AnthropicModelDef};
+use crate::engine::openai_compat::config::{ModelDef as EngineModelDef, OpenAIConfig};
 use crate::providers::spec::{AuthHeader, MaxTokensField, ProviderQuirks};
 
 fn build_quirks(p: &ProviderDef) -> ProviderQuirks {
@@ -100,11 +100,20 @@ fn build_quirks(p: &ProviderDef) -> ProviderQuirks {
 }
 
 fn build_models(p: &ProviderDef) -> Vec<EngineModelDef> {
-    p.models.iter().map(|m| EngineModelDef {
-        id: m.id.clone(), name: m.name.clone(), max_tokens: None, context_length: m.ctx as u32,
-        supports_vision: m.vision, supports_tools: m.tools, reasoning: m.reasoning, hide_reasoning: m.hide_reasoning,
-        thinking_tags: m.thinking_tags.clone(),
-    }).collect()
+    p.models
+        .iter()
+        .map(|m| EngineModelDef {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            max_tokens: None,
+            context_length: m.ctx as u32,
+            supports_vision: m.vision,
+            supports_tools: m.tools,
+            reasoning: m.reasoning,
+            hide_reasoning: m.hide_reasoning,
+            thinking_tags: m.thinking_tags.clone(),
+        })
+        .collect()
 }
 
 /// Convert TOML ProviderDef → engine OpenAIConfig for registration.
@@ -123,7 +132,10 @@ pub fn build_openai_config(p: &ProviderDef) -> OpenAIConfig {
         stream_stall_timeout_secs: p.stall_timeout.unwrap_or(360),
         models: build_models(p),
         quirks: build_quirks(p),
-        chat_path: p.chat_path.clone().unwrap_or_else(|| "/v1/chat/completions".into()),
+        chat_path: p
+            .chat_path
+            .clone()
+            .unwrap_or_else(|| "/v1/chat/completions".into()),
     }
 }
 
@@ -141,11 +153,20 @@ pub fn build_anthropic_config(p: &ProviderDef) -> AnthropicConfig {
         default_timeout_secs: p.timeout.unwrap_or(120),
         stream_first_chunk_timeout_secs: p.first_chunk_timeout.unwrap_or(200),
         stream_stall_timeout_secs: p.stall_timeout.unwrap_or(360),
-        models: p.models.iter().map(|m| AnthropicModelDef {
-            id: m.id.clone(), name: m.name.clone(), max_tokens: None, context_length: m.ctx as u32,
-            supports_vision: m.vision, supports_tools: m.tools, reasoning: m.reasoning,
-            thinking_tags: m.thinking_tags.clone(),
-        }).collect(),
+        models: p
+            .models
+            .iter()
+            .map(|m| AnthropicModelDef {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                max_tokens: None,
+                context_length: m.ctx as u32,
+                supports_vision: m.vision,
+                supports_tools: m.tools,
+                reasoning: m.reasoning,
+                thinking_tags: m.thinking_tags.clone(),
+            })
+            .collect(),
         quirks: build_quirks(p),
     }
 }
@@ -158,7 +179,10 @@ mod tests {
     fn parse_providers_toml() {
         let data = include_str!("../../providers.toml");
         let list: ProviderList = toml::from_str(data).expect("Failed to parse providers.toml");
-        assert!(!list.providers.is_empty(), "Should have at least 1 provider");
+        assert!(
+            !list.providers.is_empty(),
+            "Should have at least 1 provider"
+        );
         for p in &list.providers {
             if p.models.is_empty() {
                 println!("{} → 0 models (skipped)", p.id);

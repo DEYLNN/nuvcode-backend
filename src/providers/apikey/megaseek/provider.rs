@@ -5,12 +5,12 @@ use sqlx::PgPool;
 
 use crate::db::models::ApiKey;
 use crate::error::GatewayError;
-use crate::services::proxy_pool::{self, Candidate};
-use crate::types::chat::{ChatCompletionChunk, ChatCompletionResponse};
 use crate::providers::key_manager::KeyManager;
 use crate::providers::result::{ChatResult, ChatStreamResult, FailedKeyAttempt};
 use crate::providers::traits::Provider;
+use crate::services::proxy_pool::{self, Candidate};
 use crate::types::chat::ChatCompletionRequest;
+use crate::types::chat::{ChatCompletionChunk, ChatCompletionResponse};
 use crate::types::model::Model;
 use crate::types::provider::ProviderMetadata;
 
@@ -120,10 +120,7 @@ impl MSProvider {
     }
 
     fn build_body(&self, request: &ChatCompletionRequest, stream: bool) -> serde_json::Value {
-        let model_name = request
-            .model
-            .strip_prefix("ms/")
-            .unwrap_or(&request.model);
+        let model_name = request.model.strip_prefix("ms/").unwrap_or(&request.model);
         let mut body = serde_json::json!({
             "model": model_name,
             "messages": request.messages.iter().filter_map(|m| serde_json::to_value(m).ok()).collect::<Vec<_>>(),
@@ -170,7 +167,11 @@ impl MSProvider {
         }
         let mut last: Option<GatewayError> = None;
         for cand in proxies {
-            match self.client.send_collect_via(&cand.client, body.clone(), cred).await {
+            match self
+                .client
+                .send_collect_via(&cand.client, body.clone(), cred)
+                .await
+            {
                 Ok(r) => return Ok(r),
                 Err(e) if is_network_error(&e) => {
                     tracing::warn!(proxy = %cand.url, error = %e, "megaseek proxy unreachable, rotating");
@@ -196,7 +197,11 @@ impl MSProvider {
         }
         let mut last: Option<GatewayError> = None;
         for cand in proxies {
-            match self.client.send_stream_via(&cand.client, body.clone(), cred).await {
+            match self
+                .client
+                .send_stream_via(&cand.client, body.clone(), cred)
+                .await
+            {
                 Ok(s) => return Ok(s),
                 Err(e) if is_network_error(&e) => {
                     tracing::warn!(proxy = %cand.url, error = %e, "megaseek proxy unreachable, rotating");

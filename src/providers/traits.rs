@@ -49,4 +49,15 @@ pub trait Provider: Send + Sync {
     fn active_keys(&self) -> usize {
         0
     }
+
+    /// Whether this provider's upstream accepts image content parts.
+    ///
+    /// Default `true`: images are forwarded and the upstream model decides
+    /// (answers, or rejects) — the gateway does not pre-judge model support.
+    /// A provider whose upstream always rejects images overrides this to
+    /// `false` so the gateway returns a local 400 *before* dispatch, sparing a
+    /// wasted upstream request and API-key budget.
+    fn accepts_images(&self) -> bool {
+        true
+    }
 }

@@ -104,10 +104,18 @@ async fn fetch_combo(db: &sqlx::PgPool, combo_name: &str) -> Result<ComboConfig,
     }
 
     let backup_tiers = if workspace.as_deref() == Some("devora") {
-        sqlx::query_scalar::<_, String>("SELECT tiers FROM workspace_backup WHERE workspace = 'devora'")
-            .fetch_optional(db).await.ok().flatten()
-            .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok()).unwrap_or_default()
-    } else { Vec::new() };
+        sqlx::query_scalar::<_, String>(
+            "SELECT tiers FROM workspace_backup WHERE workspace = 'devora'",
+        )
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     Ok(ComboConfig {
         tiers,
@@ -135,7 +143,9 @@ async fn fetch_combo(db: &sqlx::PgPool, combo_name: &str) -> Result<ComboConfig,
 static CL100K: std::sync::OnceLock<Option<tiktoken_rs::CoreBPE>> = std::sync::OnceLock::new();
 
 fn cl100k() -> Option<&'static tiktoken_rs::CoreBPE> {
-    CL100K.get_or_init(|| tiktoken_rs::cl100k_base().ok()).as_ref()
+    CL100K
+        .get_or_init(|| tiktoken_rs::cl100k_base().ok())
+        .as_ref()
 }
 
 /// Safety margin applied to the raw BPE estimate before it is compared with a
@@ -163,6 +173,10 @@ fn with_safety_margin(estimated: usize) -> usize {
 /// requests by ~2.5x, which made `balanced` pick a tier too small for the prompt.
 ///
 /// Returns 0 when the BPE is unavailable, which callers already treat as "unknown".
+/// Fixed per-image token estimate used by `estimate_input_tokens`.
+/// Vision payloads are not BPE-tokenizable; 256 matches a low-detail image.
+const IMAGE_PART_TOKEN_ESTIMATE: usize = 256;
+
 pub(crate) fn estimate_input_tokens(request: &ChatCompletionRequest) -> usize {
     let Some(bpe) = cl100k() else { return 0 };
     let count = |s: &str| bpe.encode_with_special_tokens(s).len();
@@ -171,7 +185,14 @@ pub(crate) fn estimate_input_tokens(request: &ChatCompletionRequest) -> usize {
         total += count(&msg.role);
         total += 4; // overhead: role tags, separators
         if let Some(ref content) = msg.content {
-            total += count(content);
+            total += count(&content.text_lossy());
+            // Image parts: tokenizers cannot bill vision payloads via BPE; use a
+            // fixed documented estimate per image part (matches OpenAI's low-detail
+            // ballpark for a single image, without parsing data URLs).
+            if let Some(parts) = content.parts() {
+                let n_images = parts.iter().filter(|p| p.is_image()).count();
+                total += IMAGE_PART_TOKEN_ESTIMATE * n_images;
+            }
         }
         if let Some(ref reasoning) = msg.reasoning_content {
             total += count(reasoning);
@@ -218,7 +239,10 @@ pub(crate) fn estimate_input_tokens(request: &ChatCompletionRequest) -> usize {
 /// `custom_models` scans per second against a 42-row table. The sweep's result does not
 /// depend on which tier is being looked up, so resolve every tier from a single sweep
 /// instead of one sweep each.
-async fn tier_ctx_map(pm: &ProviderManager, tier_models: &[String]) -> std::collections::HashMap<String, u32> {
+async fn tier_ctx_map(
+    pm: &ProviderManager,
+    tier_models: &[String],
+) -> std::collections::HashMap<String, u32> {
     let mut wanted: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for t in tier_models {
         wanted.insert(t.as_str());
@@ -411,10 +435,18 @@ pub(crate) async fn handle_combo_request(
         && cfg.node.as_deref() == Some("devora-01")
         && cfg.alias.as_deref() == Some("deepseek-v5-flash")
     {
-        std::env::var("NUV_DEVORA_RESPONSE_AUDIT").ok().filter(|v| !v.trim().is_empty())
-    } else { None };
+        std::env::var("NUV_DEVORA_RESPONSE_AUDIT")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    } else {
+        None
+    };
     if let Some(id) = debug_id.as_deref() {
-        let system = request.messages.iter().filter(|m| m.role == "system" || m.role == "developer").count();
+        let system = request
+            .messages
+            .iter()
+            .filter(|m| m.role == "system" || m.role == "developer")
+            .count();
         crate::api::chat::response_audit::request("client_request", &request, system);
         tracing::info!(target: "devora_watermark_probe", audit_id=id, workspace=?cfg.workspace,
             node=?cfg.node, alias=?cfg.alias, route=cfg.route, stream=true,
@@ -444,8 +476,12 @@ pub(crate) async fn handle_combo_request(
             0
         };
         let tier_order = compute_tier_order(&pm, &cfg, estimated).await;
-        let primary = tier_order.into_iter().map(|idx| (idx, cfg.tiers[idx].clone())).collect();
-        let tier_order = append_backup_tiers(primary, &cfg.backup_tiers, cfg.use_backup, cfg.tiers.len());
+        let primary = tier_order
+            .into_iter()
+            .map(|idx| (idx, cfg.tiers[idx].clone()))
+            .collect();
+        let tier_order =
+            append_backup_tiers(primary, &cfg.backup_tiers, cfg.use_backup, cfg.tiers.len());
 
         tracing::info!(
             "COMBO: name={} strategy={} tiers={:?} estimated_tokens={} order={:?}",
@@ -579,10 +615,18 @@ pub(crate) async fn handle_combo_request_stream(
         && cfg.node.as_deref() == Some("devora-01")
         && cfg.alias.as_deref() == Some("deepseek-v5-flash")
     {
-        std::env::var("NUV_DEVORA_RESPONSE_AUDIT").ok().filter(|v| !v.trim().is_empty())
-    } else { None };
+        std::env::var("NUV_DEVORA_RESPONSE_AUDIT")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    } else {
+        None
+    };
     if let Some(id) = debug_id.as_deref() {
-        let system = request.messages.iter().filter(|m| m.role == "system" || m.role == "developer").count();
+        let system = request
+            .messages
+            .iter()
+            .filter(|m| m.role == "system" || m.role == "developer")
+            .count();
         crate::api::chat::response_audit::request("client_request", &request, system);
         tracing::info!(target: "devora_watermark_probe", audit_id=id, workspace=?cfg.workspace,
             node=?cfg.node, alias=?cfg.alias, route=cfg.route, stream=true,
@@ -612,8 +656,12 @@ pub(crate) async fn handle_combo_request_stream(
             0
         };
         let tier_order = compute_tier_order(&pm, &cfg, estimated).await;
-        let primary = tier_order.into_iter().map(|idx| (idx, cfg.tiers[idx].clone())).collect();
-        let tier_order = append_backup_tiers(primary, &cfg.backup_tiers, cfg.use_backup, cfg.tiers.len());
+        let primary = tier_order
+            .into_iter()
+            .map(|idx| (idx, cfg.tiers[idx].clone()))
+            .collect();
+        let tier_order =
+            append_backup_tiers(primary, &cfg.backup_tiers, cfg.use_backup, cfg.tiers.len());
 
         tracing::info!(
             "COMBO STREAM: name={} strategy={} tiers={:?} estimated_tokens={} order={:?}",
@@ -770,7 +818,10 @@ mod tests {
                 (5, "q/y".to_string()),
             ]
         );
-        assert_eq!(append_backup_tiers(primary.clone(), &backup, false, 4), primary);
+        assert_eq!(
+            append_backup_tiers(primary.clone(), &backup, false, 4),
+            primary
+        );
     }
 
     #[test]
@@ -874,6 +925,27 @@ mod tests {
         );
     }
 
+    // Image parts: text is BPE-counted via text_lossy(), each image adds the
+    // fixed documented IMAGE_PART_TOKEN_ESTIMATE (256).
+    #[test]
+    fn estimate_counts_image_parts() {
+        let plain = base_request(vec![text_msg("user", "describe this")]);
+        let plain_est = estimate_input_tokens(&plain);
+
+        let mut img_msg: Message = serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "describe this"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+            ]
+        }))
+        .unwrap();
+        img_msg.role = "user".into();
+        let with_image = base_request(vec![img_msg]);
+        let img_est = estimate_input_tokens(&with_image);
+        assert_eq!(img_est, plain_est + 256, "one image part adds 256 tokens");
+    }
+
     // Safety margin: 0 stays 0 (unknown), non-zero is inflated ~30%.
     #[test]
     fn safety_margin_only_scales_known_estimates() {
@@ -887,7 +959,10 @@ mod tests {
     fn balanced_rejects_tight_fit_after_margin() {
         let ctxs = [200_000u32, 1_000_000];
         let order = order_tiers(&ctxs, "balanced", 200_000);
-        assert!(!order.contains(&0), "200K tier must be dropped for a 200K estimate");
+        assert!(
+            !order.contains(&0),
+            "200K tier must be dropped for a 200K estimate"
+        );
         assert_eq!(order, vec![1], "only the 1M tier remains");
     }
 

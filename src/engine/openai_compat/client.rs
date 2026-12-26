@@ -1,11 +1,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::error::GatewayError;
-use crate::providers::spec::AuthHeader;
 use crate::engine::openai_compat::auth::ApiKeyAuth;
 use crate::engine::openai_compat::config::OpenAIConfig;
 use crate::engine::openai_compat::types::{ChatRequest, ChatResponse};
+use crate::error::GatewayError;
+use crate::providers::spec::AuthHeader;
 
 /// Generic HTTP client for OpenAI-compatible providers.
 pub struct Client {
@@ -24,11 +24,7 @@ impl Client {
         Self { config, http }
     }
 
-    fn add_auth_header(
-        &self,
-        headers: &mut reqwest::header::HeaderMap,
-        auth: &ApiKeyAuth,
-    ) {
+    fn add_auth_header(&self, headers: &mut reqwest::header::HeaderMap, auth: &ApiKeyAuth) {
         use reqwest::header::HeaderValue;
         match self.config.quirks.auth_header {
             AuthHeader::Bearer => {
@@ -101,11 +97,7 @@ impl Client {
         self.add_auth_header(&mut headers, auth);
         let url = format!("{}{}", self.config.base_url, self.config.chat_path);
 
-        let req = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .json(request);
+        let req = self.http.post(&url).headers(headers).json(request);
 
         let resp = req
             .send()

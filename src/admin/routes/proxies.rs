@@ -25,7 +25,8 @@ use crate::state::AppState;
 
 type ApiError = (StatusCode, Json<serde_json::Value>);
 
-const SELECT_COLS: &str = "id, scheme, host, port, COALESCE(username, ''), COALESCE(password, ''), \
+const SELECT_COLS: &str =
+    "id, scheme, host, port, COALESCE(username, ''), COALESCE(password, ''), \
      label, COALESCE(country, ''), COALESCE(city, ''), \
      is_active, latency_ms, success_count, fail_count, used_by, last_checked_at, created_at";
 
@@ -69,8 +70,22 @@ pub struct ProxyResponse {
 
 fn to_response(row: ProxyRow) -> ProxyResponse {
     let (
-        id, scheme, host, port, username, password, label, country, city,
-        is_active, latency_ms, success_count, fail_count, used_by, last_checked_at, created_at,
+        id,
+        scheme,
+        host,
+        port,
+        username,
+        password,
+        label,
+        country,
+        city,
+        is_active,
+        latency_ms,
+        success_count,
+        fail_count,
+        used_by,
+        last_checked_at,
+        created_at,
     ) = row;
 
     let total = success_count + fail_count;
@@ -81,8 +96,21 @@ fn to_response(row: ProxyRow) -> ProxyResponse {
     };
 
     ProxyResponse {
-        id, scheme, host, port, username, password, label, country, city,
-        is_active, latency_ms, success_rate, used_by, last_checked_at, created_at,
+        id,
+        scheme,
+        host,
+        port,
+        username,
+        password,
+        label,
+        country,
+        city,
+        is_active,
+        latency_ms,
+        success_rate,
+        used_by,
+        last_checked_at,
+        created_at,
     }
 }
 
@@ -110,9 +138,8 @@ async fn fetch_one(db: &sqlx::PgPool, id: &str) -> Option<ProxyResponse> {
 /* ------------------------------------------------------------------ */
 
 pub async fn api_list_proxies(State(state): State<Arc<AppState>>) -> Json<Vec<ProxyResponse>> {
-    let q = format!(
-        "SELECT {SELECT_COLS} FROM proxies ORDER BY is_active DESC, scheme, host, port"
-    );
+    let q =
+        format!("SELECT {SELECT_COLS} FROM proxies ORDER BY is_active DESC, scheme, host, port");
     let rows = sqlx::query_as::<_, ProxyRow>(&q)
         .fetch_all(&state.db)
         .await
@@ -186,7 +213,14 @@ impl ProxyInput {
             return Err("credentials too long".into());
         }
 
-        Ok((scheme, host, self.port, username, password, self.label.clone()))
+        Ok((
+            scheme,
+            host,
+            self.port,
+            username,
+            password,
+            self.label.clone(),
+        ))
     }
 }
 
@@ -195,7 +229,10 @@ pub async fn api_bulk_import(
     Json(req): Json<BulkImportRequest>,
 ) -> Result<Json<BulkImportResponse>, ApiError> {
     if req.items.is_empty() {
-        return Ok(Json(BulkImportResponse { added: 0, skipped: 0 }));
+        return Ok(Json(BulkImportResponse {
+            added: 0,
+            skipped: 0,
+        }));
     }
     if req.items.len() > 5000 {
         return Err(err(
@@ -388,7 +425,12 @@ pub async fn api_test_proxy(
         .proxy(proxy)
         .timeout(Duration::from_secs(8))
         .build()
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("client build: {e}")))?;
+        .map_err(|e| {
+            err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("client build: {e}"),
+            )
+        })?;
 
     let started = Instant::now();
     let outcome = client.get(TEST_URL).send().await;

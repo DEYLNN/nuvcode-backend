@@ -66,7 +66,11 @@ pub async fn api_database_info(State(state): State<Arc<AppState>>) -> Json<Datab
             .await
             .unwrap_or(0);
         total_rows += rows;
-        tables.push(TableInfo { name: name.clone(), rows, row_count: rows });
+        tables.push(TableInfo {
+            name: name.clone(),
+            rows,
+            row_count: rows,
+        });
     }
 
     let backup_count: i64 = std::path::Path::new("data/backups")
@@ -74,7 +78,14 @@ pub async fn api_database_info(State(state): State<Arc<AppState>>) -> Json<Datab
         .map(|d| d.flatten().count() as i64)
         .unwrap_or(0);
 
-    Json(DatabaseInfo { url, size_bytes, size_mb, tables, total_rows, backup_count })
+    Json(DatabaseInfo {
+        url,
+        size_bytes,
+        size_mb,
+        tables,
+        total_rows,
+        backup_count,
+    })
 }
 
 pub async fn api_database_export(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
@@ -82,10 +93,14 @@ pub async fn api_database_export(State(state): State<Arc<AppState>>) -> Json<ser
     let mut out: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
 
     for name in &table_names {
-        if EXCLUDED_TABLES.contains(&name.as_str()) { continue; }
+        if EXCLUDED_TABLES.contains(&name.as_str()) {
+            continue;
+        }
 
         let cols = fetch_columns(&state.db, name).await;
-        if cols.is_empty() { continue; }
+        if cols.is_empty() {
+            continue;
+        }
 
         let q = format!("SELECT * FROM \"{}\"", name);
         let rows = match sqlx::query(&q).fetch_all(&state.db).await {
@@ -102,19 +117,18 @@ pub async fn api_database_export(State(state): State<Arc<AppState>>) -> Json<ser
                         serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s))
                     }
                     Ok(s) => serde_json::Value::String(s),
-                    Err(_) => {
-                        match sqlx::Row::try_get::<i64, _>(row, i) { Ok(n) => {
-                            serde_json::Value::Number(n.into())
-                        } _ => { match sqlx::Row::try_get::<f64, _>(row, i) { Ok(f) => {
-                            serde_json::Number::from_f64(f)
+                    Err(_) => match sqlx::Row::try_get::<i64, _>(row, i) {
+                        Ok(n) => serde_json::Value::Number(n.into()),
+                        _ => match sqlx::Row::try_get::<f64, _>(row, i) {
+                            Ok(f) => serde_json::Number::from_f64(f)
                                 .map(|n| serde_json::Value::Number(n))
-                                .unwrap_or(serde_json::Value::Null)
-                        } _ => { match sqlx::Row::try_get::<bool, _>(row, i) { Ok(b) => {
-                            serde_json::Value::Bool(b)
-                        } _ => {
-                            serde_json::Value::Null
-                        }}}}}}
-                    }
+                                .unwrap_or(serde_json::Value::Null),
+                            _ => match sqlx::Row::try_get::<bool, _>(row, i) {
+                                Ok(b) => serde_json::Value::Bool(b),
+                                _ => serde_json::Value::Null,
+                            },
+                        },
+                    },
                 };
                 obj.insert(col.clone(), val);
             }
@@ -145,29 +159,40 @@ pub async fn api_database_import(
 
     for (table_name, rows) in req.tables.iter() {
         if !allowed.contains(table_name) {
-            errors.push(format!("Table not allowed or doesn't exist: {}", table_name));
+            errors.push(format!(
+                "Table not allowed or doesn't exist: {}",
+                table_name
+            ));
             continue;
         }
         if EXCLUDED_TABLES.contains(&table_name.as_str()) {
             errors.push(format!("Skipping excluded table: {}", table_name));
             continue;
         }
-        if rows.is_empty() { continue; }
+        if rows.is_empty() {
+            continue;
+        }
 
         // Get existing columns to match against
         let existing_cols = fetch_columns(&state.db, table_name).await;
 
         let first = match rows[0].as_object() {
             Some(o) => o,
-            None => { errors.push(format!("Invalid row in {}", table_name)); continue; }
+            None => {
+                errors.push(format!("Invalid row in {}", table_name));
+                continue;
+            }
         };
 
         // Filter columns to only those that exist in the table
-        let cols: Vec<String> = first.keys()
+        let cols: Vec<String> = first
+            .keys()
             .filter(|k| existing_cols.contains(k))
             .cloned()
             .collect();
-        if cols.is_empty() { continue; }
+        if cols.is_empty() {
+            continue;
+        }
 
         if req.replace {
             let del = format!("DELETE FROM \"{}\"", table_name);
@@ -177,12 +202,25 @@ pub async fn api_database_import(
             }
         }
 
-        let placeholders: String = (1..=cols.len()).map(|i| format!("${}", i)).collect::<Vec<_>>().join(",");
-        let col_list = cols.iter().map(|c| format!("\"{}\"", c)).collect::<Vec<_>>().join(",");
-        let ins = format!("INSERT INTO \"{}\" ({}) VALUES ({})", table_name, col_list, placeholders);
+        let placeholders: String = (1..=cols.len())
+            .map(|i| format!("${}", i))
+            .collect::<Vec<_>>()
+            .join(",");
+        let col_list = cols
+            .iter()
+            .map(|c| format!("\"{}\"", c))
+            .collect::<Vec<_>>()
+            .join(",");
+        let ins = format!(
+            "INSERT INTO \"{}\" ({}) VALUES ({})",
+            table_name, col_list, placeholders
+        );
 
         for row in rows {
-            let obj = match row.as_object() { Some(o) => o, None => continue };
+            let obj = match row.as_object() {
+                Some(o) => o,
+                None => continue,
+            };
             let mut q = sqlx::query(&ins);
             for col in &cols {
                 let v = obj.get(col).cloned().unwrap_or(serde_json::Value::Null);
@@ -190,9 +228,13 @@ pub async fn api_database_import(
                     serde_json::Value::Null => q.bind(Option::<String>::None),
                     serde_json::Value::Bool(b) => q.bind(b),
                     serde_json::Value::Number(n) => {
-                        if let Some(i) = n.as_i64() { q.bind(i) }
-                        else if let Some(f) = n.as_f64() { q.bind(f) }
-                        else { q.bind(n.to_string()) }
+                        if let Some(i) = n.as_i64() {
+                            q.bind(i)
+                        } else if let Some(f) = n.as_f64() {
+                            q.bind(f)
+                        } else {
+                            q.bind(n.to_string())
+                        }
                     }
                     serde_json::Value::String(s) => q.bind(s),
                     other => q.bind(other.to_string()),

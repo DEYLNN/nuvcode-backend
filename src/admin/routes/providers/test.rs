@@ -108,7 +108,7 @@ pub async fn api_test_model(
                 .response
                 .choices
                 .first()
-                .and_then(|c| c.message.content.clone())
+                .and_then(|c| c.message.content.as_ref().map(|x| x.text_lossy()))
                 .unwrap_or_default();
             let usage = result.response.usage.unwrap_or(crate::types::chat::Usage {
                 prompt_tokens: 0,

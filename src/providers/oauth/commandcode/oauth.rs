@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
 use std::sync::Arc;
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -70,10 +70,7 @@ pub async fn start(_public_url: &str) -> OAuthStartResponse {
 
 /// Handle the POST callback from the studio page.
 /// Validates the state, extracts apiKey, saves to DB.
-pub async fn handle_callback(
-    state: &Arc<AppState>,
-    req: &CallbackRequest,
-) -> Result<(), String> {
+pub async fn handle_callback(state: &Arc<AppState>, req: &CallbackRequest) -> Result<(), String> {
     let oauth_state = req.state.as_deref().unwrap_or("");
     if oauth_state.is_empty() {
         return Err("CommandCode: missing state".into());
@@ -107,10 +104,7 @@ pub async fn handle_callback(
 
 /// Manual token paste — user provides apiKey directly.
 /// Validate with /alpha/whoami, save to DB.
-pub async fn handle_manual(
-    state: &Arc<AppState>,
-    req: &ManualTokenRequest,
-) -> Result<(), String> {
+pub async fn handle_manual(state: &Arc<AppState>, req: &ManualTokenRequest) -> Result<(), String> {
     let api_key = req
         .api_key
         .as_deref()
@@ -206,13 +200,9 @@ async fn save_token(
     if let Some(uname) = user_name {
         kv["userName"] = json!(uname);
     }
-    let kv_str =
-        serde_json::to_string(&kv).map_err(|e| format!("CommandCode serialize: {e}"))?;
+    let kv_str = serde_json::to_string(&kv).map_err(|e| format!("CommandCode serialize: {e}"))?;
 
-    let label = user_name
-        .or(user_id)
-        .unwrap_or("commandcode")
-        .to_string();
+    let label = user_name.or(user_id).unwrap_or("commandcode").to_string();
 
     sqlx::query(
         "INSERT INTO api_keys (id, provider_id, key_value, label, is_active, key_type, created_at, updated_at) VALUES ($1, 'cc', $2, $3, true, 'oauth', $4, $5)",

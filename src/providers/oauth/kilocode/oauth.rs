@@ -1,6 +1,6 @@
-use std::sync::Arc;
-use serde_json::Value;
 use crate::state::AppState;
+use serde_json::Value;
+use std::sync::Arc;
 
 const POLL_URL_BASE: &str = "https://api.kilo.ai/api/device-auth/codes";
 const PROFILE_URL: &str = "https://api.kilo.ai/api/profile";
@@ -25,7 +25,10 @@ pub async fn start() -> Result<Value, String> {
         let body = resp.text().await.unwrap_or_default();
         return Err(format!("KiloCode API HTTP {status}: {body}"));
     }
-    let text = resp.text().await.map_err(|e| format!("KiloCode body: {e}"))?;
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("KiloCode body: {e}"))?;
     if text.is_empty() {
         return Err("KiloCode API returned empty body".into());
     }
@@ -55,16 +58,25 @@ pub async fn poll(device_code: &str) -> Result<Value, String> {
         return Ok(serde_json::json!({"error": "authorization_pending"}));
     }
     if resp.status() == 403 {
-        return Ok(serde_json::json!({"error": "access_denied", "error_description": "Authorization denied by user"}));
+        return Ok(
+            serde_json::json!({"error": "access_denied", "error_description": "Authorization denied by user"}),
+        );
     }
     if resp.status() == 410 {
-        return Ok(serde_json::json!({"error": "expired_token", "error_description": "Authorization code expired"}));
+        return Ok(
+            serde_json::json!({"error": "expired_token", "error_description": "Authorization code expired"}),
+        );
     }
     if !resp.status().is_success() {
-        return Ok(serde_json::json!({"error": "poll_failed", "error_description": format!("Poll failed: {}", resp.status())}));
+        return Ok(
+            serde_json::json!({"error": "poll_failed", "error_description": format!("Poll failed: {}", resp.status())}),
+        );
     }
 
-    let text = resp.text().await.map_err(|e| format!("KiloCode body: {e}"))?;
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("KiloCode body: {e}"))?;
     let data: Value = serde_json::from_str(&text).map_err(|e| format!("KiloCode parse: {e}"))?;
 
     if data["status"] == "approved" {
@@ -101,10 +113,16 @@ pub async fn poll(device_code: &str) -> Result<Value, String> {
 }
 
 pub async fn save_token(state: &Arc<AppState>, data: &Value) -> Result<(), String> {
-    let kid = format!("key_{}", uuid::Uuid::new_v4().to_string().split('-').next().unwrap());
+    let kid = format!(
+        "key_{}",
+        uuid::Uuid::new_v4().to_string().split('-').next().unwrap()
+    );
     let now = chrono::Utc::now().to_rfc3339();
     let access_token = data["access_token"].as_str().unwrap_or_default();
-    let email = data["_userEmail"].as_str().or_else(|| data["email"].as_str()).unwrap_or("kilocode");
+    let email = data["_userEmail"]
+        .as_str()
+        .or_else(|| data["email"].as_str())
+        .unwrap_or("kilocode");
     let org_id = data["_orgId"].as_str().map(String::from);
 
     let mut kv = serde_json::json!({
@@ -128,6 +146,11 @@ pub async fn save_token(state: &Arc<AppState>, data: &Value) -> Result<(), Strin
     .await
     .map_err(|e| format!("KiloCode DB: {e}"))?;
 
-    let _ = state.provider_manager.write().await.reload_provider("kc").await;
+    let _ = state
+        .provider_manager
+        .write()
+        .await
+        .reload_provider("kc")
+        .await;
     Ok(())
 }

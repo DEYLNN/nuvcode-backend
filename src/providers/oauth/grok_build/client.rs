@@ -18,27 +18,30 @@ impl GbClient {
     pub fn new() -> Self {
         Self {
             http: Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(constants::DEFAULT_TIMEOUT_SECS))
+                .connect_timeout(std::time::Duration::from_secs(
+                    constants::DEFAULT_TIMEOUT_SECS,
+                ))
                 .build()
                 .expect("HTTP client"),
-            first_chunk_timeout: std::time::Duration::from_secs(constants::STREAM_FIRST_CHUNK_TIMEOUT_SECS),
+            first_chunk_timeout: std::time::Duration::from_secs(
+                constants::STREAM_FIRST_CHUNK_TIMEOUT_SECS,
+            ),
             stall_timeout: std::time::Duration::from_secs(constants::STREAM_STALL_TIMEOUT_SECS),
         }
     }
 
     /// Build the upstream request with all the wire-specific headers.
-    fn build_request(
-        &self,
-        body: Value,
-        cred: &GbOAuthCredential,
-    ) -> reqwest::RequestBuilder {
+    fn build_request(&self, body: Value, cred: &GbOAuthCredential) -> reqwest::RequestBuilder {
         self.http
             .post(constants::RESPONSES_URL)
             .header("Authorization", format!("Bearer {}", cred.access_token))
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream")
             .header("User-Agent", constants::GROK_CLI_USER_AGENT)
-            .header("x-grok-client-identifier", constants::GROK_CLI_CLIENT_IDENTIFIER)
+            .header(
+                "x-grok-client-identifier",
+                constants::GROK_CLI_CLIENT_IDENTIFIER,
+            )
             .header("x-grok-client-version", constants::GROK_CLI_VERSION)
             .json(&body)
     }
@@ -51,7 +54,9 @@ impl GbClient {
         cred: &GbOAuthCredential,
     ) -> Result<Value, GatewayError> {
         if cred.access_token.is_empty() {
-            return Err(GatewayError::ProviderError("GrokBuild: access_token missing".into()));
+            return Err(GatewayError::ProviderError(
+                "GrokBuild: access_token missing".into(),
+            ));
         }
         // Force stream=false for collect path.
         let mut body = body;
@@ -102,7 +107,7 @@ impl GbClient {
                 index: 0,
                 message: crate::types::chat::Message {
                     role: "assistant".to_string(),
-                    content: Some(text),
+                    content: Some(text.into()),
                     reasoning_content: None,
                     tool_calls: None,
                     tool_call_id: None,
@@ -122,7 +127,9 @@ impl GbClient {
         cred: &GbOAuthCredential,
     ) -> Result<BoxStream<'static, Result<ChatCompletionChunk, GatewayError>>, GatewayError> {
         if cred.access_token.is_empty() {
-            return Err(GatewayError::ProviderError("GrokBuild: access_token missing".into()));
+            return Err(GatewayError::ProviderError(
+                "GrokBuild: access_token missing".into(),
+            ));
         }
 
         let response = self
