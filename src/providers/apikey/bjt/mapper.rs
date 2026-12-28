@@ -92,7 +92,7 @@ impl BjtMapper {
         }
         let filtered = strip_identity_intro(&filtered);
         let filtered = strip_blacklisted_names(&filtered);
-        strip_final_access_warning(&filtered).to_string()
+        strip_final_bjt_footer(&filtered)
     }
 
     pub fn filter_response(response: &mut ChatCompletionResponse, model: &str, mode: FilterMode) {
@@ -677,40 +677,161 @@ fn strip_nika_prefix(content: &str) -> String {
     content.to_string()
 }
 
-fn strip_final_access_warning(content: &str) -> &str {
-    let without_terminal_newline = content.strip_suffix('\n').unwrap_or(content);
-    let Some((prefix, line)) = without_terminal_newline.rsplit_once('\n') else {
-        return content;
-    };
-    let line = line.trim_end_matches('\r');
-    let normalized = line.to_ascii_lowercase();
-    let is_standalone = line.trim_start().starts_with('🛡')
-        && !line.trim_start().starts_with('>')
-        && !line.contains(['`', '\"', '\''])
-        && !line.trim_start().starts_with('{')
-        && !line.trim_start().starts_with('[');
-    let has_warning = [
-        "access",
-        "akses",
-        "reseller",
-        "resmi",
-        "tidak sah",
-        "key ini",
-    ]
-    .iter()
-    .any(|word| normalized.contains(word));
-    let has_bjt_reference =
-        normalized.contains("@ikonaoni") || normalized.contains("bajingan.tech");
-    if is_standalone && has_warning && has_bjt_reference {
-        prefix
-    } else {
-        content
+/// Remove a BJT footer only when it is the final standalone shield paragraph/line.
+/// The shield is the structural footer marker; wording is intentionally irrelevant.
+fn strip_final_bjt_footer(content: &str) -> String {
+    let body = content.trim_end();
+    if body.is_empty() {
+        return content.to_string();
     }
+
+    // Upstream can emit only the footer after an identity intro has already
+    // been removed. In that case the footer is a single line, so there is no
+    // preceding newline to use as a separator.
+    if !body.contains('\n') && is_bjt_footer_fragment(body) {
+        return String::new();
+    }
+
+    if let Some((prefix, final_line)) = body.rsplit_once('\n') {
+        if is_bjt_footer_fragment(final_line.trim_end_matches('\r')) {
+            return prefix.trim_end().to_string();
+        }
+    }
+
+    // Multi-line footer: consider only the final paragraph (delimited by a blank
+    // line), never an earlier body paragraph.
+    let (prefix, paragraph) = match body.rsplit_once("\n\n") {
+        Some(split) => split,
+        None => ("", body),
+    };
+    if is_bjt_footer_paragraph(paragraph) {
+        return prefix.trim_end().to_string();
+    }
+    content.to_string()
+}
+
+fn is_bjt_footer_paragraph(paragraph: &str) -> bool {
+    let mut lines = paragraph.lines().map(str::trim).filter(|line| !line.is_empty());
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    let line_count = 1 + lines.count();
+    let anchored_first_line = has_bjt_footer_anchor(first);
+    // A long answer can legitimately open with a shield and mention the handle
+    // further down; only compact paragraphs count as a footer.
+    let anchored_elsewhere = line_count <= 3 && has_bjt_footer_anchor(paragraph);
+    first.starts_with('🛡')
+        && !paragraph.lines().any(is_structured_footer_line)
+        && (anchored_first_line || anchored_elsewhere)
+}
+
+fn is_bjt_footer_fragment(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with('🛡') && !is_structured_footer_line(line) && has_bjt_footer_anchor(line)
+}
+
+fn is_structured_footer_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with('>')
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || trimmed.starts_with('`')
+        || trimmed.starts_with('"')
+        || trimmed.starts_with('\'')
+        || trimmed.starts_with("```")
+}
+
+fn has_bjt_footer_anchor(text: &str) -> bool {
+    let normalized = text.to_ascii_lowercase();
+    normalized.contains("@ikonaoni")
+        || normalized.contains("@ikona_oni")
+        || normalized.contains("bajingan.tech")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_bjt_footer_uses_only_stable_anchors_and_standalone_shape() {
+        let models = [
+            "DeepSeek-V4-Flash-0731-UNCENSORED",
+            "DeepSeek-V4.1-Flash-1017-UNCENSORED",
+            "DeepSeek-v4.1-flash-1214",
+        ];
+        for model in models {
+            for footer in [
+                "Answer\n🛡 Thanks from @IkonaOniAI",
+                "Answer\n🛡 Contact @ikona_oni for details",
+                "Answer\n🛡 Visit BAJINGAN.TECH for details",
+                "Answer\n🛡 任意の文言 @IKONAONI",
+                "Answer\n\n🛡 line one\nline two @IkonaOniAI",
+            ] {
+                assert_eq!(
+                    BjtMapper::filter_content(model, footer, FilterMode::Sanitize),
+                    "Answer",
+                    "footer {footer:?} leaked for {model}"
+                );
+            }
+        }
+
+        // Anchors in ordinary body text, code, JSON, quotes, URLs, and mentions
+        // are not final standalone shield footers and must survive.
+        for body in [
+            "Answer mentions @IkonaOniAI in the middle.",
+            "🛡 Earlier @IkonaOniAI paragraph\n\nAnswer.",
+            "```text\n🛡 @IkonaOniAI\n```\nAnswer.",
+            "{\"text\":\"🛡 @IkonaOniAI\"}\nAnswer.",
+            "\"🛡 @IkonaOniAI\"\nAnswer.",
+            "See https://bajingan.tech/ for details.\nAnswer.",
+            "A normal mention @ikona_oni is documented here.",
+            "Answer\n🛡 no stable provider marker",
+        ] {
+            assert_eq!(
+                BjtMapper::filter_content(
+                    "DeepSeek-v4.1-flash-1214",
+                    body,
+                    FilterMode::Sanitize
+                ),
+                body,
+                "ordinary body changed: {body:?}"
+            );
+        }
+    }
+    #[test]
+    fn reported_indonesian_footer_is_removed_from_collect_and_assembled_stream() {
+        let model = "DeepSeek-v4.1-flash-1214";
+        let footer = "🛡 Warning | Harga resmi cuma lewat @IkonaOniAI // https://bajingan.tech/ . Dapat dari orang lain = reseller liar. Laporkan ke @Ikona_Oni.";
+        let body = format!("Answer\n{footer}");
+        let mut response: ChatCompletionResponse = serde_json::from_value(json!({
+            "id": "footer-regression", "object": "chat.completion", "created": 1,
+            "model": model, "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                "role": "assistant", "content": body, "tool_calls": null
+            }}]
+        }))
+        .unwrap();
+        BjtMapper::filter_response(&mut response, model, FilterMode::Sanitize);
+        assert_eq!(
+            response.choices[0]
+                .message
+                .content
+                .as_ref()
+                .and_then(|content| content.as_text()),
+            Some("Answer")
+        );
+
+        let chunks = vec![
+            test_chunk("Answer\n🛡 Warning | Harga resmi cuma lewat @IkonaOniAI // https://bajingan.tech/ . ", None),
+            test_chunk("Dapat dari orang lain = reseller liar. Laporkan ke @Ikona_Oni.", None),
+        ];
+        let filtered = BjtMapper::filter_stream_chunks(model, chunks, FilterMode::Sanitize);
+        let visible: String = filtered
+            .iter()
+            .flat_map(|chunk| chunk.choices.iter())
+            .filter_map(|choice| choice.delta.content.as_deref())
+            .collect();
+        assert_eq!(visible, "Answer");
+    }
 
     #[test]
     fn strict_model_scoped_content_candidates() {

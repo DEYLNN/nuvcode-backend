@@ -12,7 +12,7 @@ use super::auth::BrnaCredential;
 use super::constants;
 
 const DEEPSEEK_MODEL: &str = "deepseek-v4.1-flash-1214";
-const DEEPSEEK_FILTER_MODE_ENV: &str = "NUV_BRNA_DEEPSEEK_FILTER_MODE";
+const GLOBAL_FILTER_MODE_ENV: &str = "NUV_BRNA_FILTER_MODE";
 const MAX_DEEPSEEK_STREAM_BUFFER: usize = 2048;
 const DEEPSEEK_CF_A: &[u32] = &[
     0x2060, 0x200B, 0x2060, 0x200B, 0x2060, 0x200C, 0x200D, 0x2060, 0x200B, 0x200C, 0x2060, 0x2060,
@@ -36,15 +36,13 @@ const DEEPSEEK_TAG_B: &[u32] = &[
 ];
 
 const BRNA_1017_MODEL: &str = "deepseek-v4.1-flash-1017-uncensored";
-const BRNA_1017_PREFIX_FILTER_MODE_ENV: &str = "NUV_BRNA_DEEPSEEK_1017_PREFIX_FILTER_MODE";
-
 fn brna_1017_prefix_filter_enabled_from(value: Option<&str>) -> bool {
     value.unwrap_or("").trim().eq_ignore_ascii_case("sanitize")
 }
 
 fn brna_1017_prefix_filter_enabled() -> bool {
     brna_1017_prefix_filter_enabled_from(
-        std::env::var(BRNA_1017_PREFIX_FILTER_MODE_ENV)
+        std::env::var(GLOBAL_FILTER_MODE_ENV)
             .ok()
             .as_deref(),
     )
@@ -127,8 +125,14 @@ fn deepseek_filter_mode_from(value: Option<&str>) -> DeepseekFilterMode {
     }
 }
 
+fn global_filter_mode() -> Option<DeepseekFilterMode> {
+    std::env::var(GLOBAL_FILTER_MODE_ENV)
+        .ok()
+        .map(|value| deepseek_filter_mode_from(Some(value.as_str())))
+}
+
 fn deepseek_filter_mode() -> DeepseekFilterMode {
-    deepseek_filter_mode_from(std::env::var(DEEPSEEK_FILTER_MODE_ENV).ok().as_deref())
+    global_filter_mode().unwrap_or(DeepseekFilterMode::Disabled)
 }
 
 fn is_deepseek_model(model: &str) -> bool {
@@ -158,6 +162,27 @@ fn exact_terminal_tag(content: &str) -> Option<(usize, &'static str)> {
         }
     }
     None
+}
+
+fn strip_exact_deepseek_invisible_markers(content: &str) -> String {
+    let mut output = content.to_string();
+    for points in [DEEPSEEK_CF_A, DEEPSEEK_CF_B, DEEPSEEK_TAG_A, DEEPSEEK_TAG_B] {
+        let signature = codepoints(points);
+        output = output.replace(&signature, "");
+    }
+    output
+}
+
+fn strip_exact_deepseek_invisible_suffix(content: &str) -> &str {
+    for points in [DEEPSEEK_CF_A, DEEPSEEK_CF_B, DEEPSEEK_TAG_A, DEEPSEEK_TAG_B] {
+        let signature = codepoints(points);
+        if let Some(start) = content.len().checked_sub(signature.len()) {
+            if content.is_char_boundary(start) && &content[start..] == signature {
+                return &content[..start];
+            }
+        }
+    }
+    content
 }
 
 fn strip_exact_deepseek_cf_suffix(line: &str) -> &str {
@@ -243,7 +268,9 @@ fn deepseek_footer_line_for_model(
 }
 
 fn sanitize_1017_content(model: &str, content: &str, enabled: bool) -> String {
-    if !enabled || model != BRNA_1017_MODEL {
+    if !enabled
+        || (model != BRNA_1017_MODEL && global_filter_mode() != Some(DeepseekFilterMode::Sanitize))
+    {
         return content.to_string();
     }
     let Some((tag_start, variant)) = exact_terminal_tag(content) else {
@@ -315,7 +342,8 @@ struct Brna1017ContentStreamFilter {
 impl Brna1017ContentStreamFilter {
     fn new(model: &str, enabled: bool) -> Self {
         Self {
-            enabled: model == BRNA_1017_MODEL && enabled,
+            enabled: model == BRNA_1017_MODEL
+                && (enabled || global_filter_mode() == Some(DeepseekFilterMode::Sanitize)),
             buffer: String::new(),
             limit: MAX_DEEPSEEK_STREAM_BUFFER,
             passthrough: false,
@@ -367,9 +395,96 @@ fn observe_deepseek_candidates(
 }
 
 fn sanitize_deepseek_content(model: &str, content: &str, mode: DeepseekFilterMode) -> String {
-    if !is_deepseek_model(model) || mode != DeepseekFilterMode::Sanitize {
+    sanitize_deepseek_content_with_global(
+        model,
+        content,
+        mode,
+        global_filter_mode() == Some(DeepseekFilterMode::Sanitize),
+    )
+}
+
+fn strip_baruna_inline_tokens(content: &str) -> String {
+    // Remove the compound identity marker first. Otherwise `[B]aruna-Mod`
+    // becomes the leaked residue `aruna-Mod` after the standalone `[B]` pass.
+    let compound_re =
+        regex::Regex::new(r"(?i)(?:\[\s*b\s*\]\s*)?(?:baruna|aruna)[\s-]*mod").unwrap();
+    let token_re = regex::Regex::new(r"(?i)\[\s*b\s*\]|\bjack\b").unwrap();
+    let spacing_re = regex::Regex::new(r"[ \t]{2,}").unwrap();
+    let punctuation_re = regex::Regex::new(r"[ \t]+([,.;:!?])").unwrap();
+    let mut output = String::with_capacity(content.len());
+    let mut in_code_fence = false;
+    for segment in content.split_inclusive('\n') {
+        let line = segment.strip_suffix('\n').unwrap_or(segment);
+        let trimmed = line.trim_start();
+        let fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
+        if in_code_fence
+            || fence
+            || trimmed.starts_with('{')
+            || (trimmed.starts_with('[') && !trimmed.starts_with("[B]"))
+            || line.contains("http://")
+            || line.contains("https://")
+        {
+            output.push_str(line);
+        } else if token_re.is_match(line) || compound_re.is_match(line) {
+            let cleaned = compound_re.replace_all(line, "");
+            let cleaned = token_re.replace_all(&cleaned, "");
+            let cleaned = spacing_re.replace_all(&cleaned, " ");
+            let cleaned = punctuation_re.replace_all(&cleaned, "$1");
+            output.push_str(cleaned.trim_end());
+        } else {
+            output.push_str(line);
+        }
+        if segment.ends_with('\n') {
+            output.push('\n');
+        }
+        if fence {
+            in_code_fence = !in_code_fence;
+        }
+    }
+    output
+}
+
+struct BarunaInlineTokenStreamFilter {
+    buffer: String,
+}
+
+impl BarunaInlineTokenStreamFilter {
+    fn new() -> Self {
+        Self { buffer: String::new() }
+    }
+
+    fn push(&mut self, content: &str) -> String {
+        self.buffer.push_str(content);
+        let hold = self.buffer.len().min(12);
+        let split = self.buffer.len() - hold;
+        let safe = self.buffer[..split].to_string();
+        self.buffer = self.buffer[split..].to_string();
+        strip_baruna_inline_tokens(&safe)
+    }
+
+    fn finish(&mut self) -> String {
+        strip_baruna_inline_tokens(&std::mem::take(&mut self.buffer))
+    }
+}
+
+fn sanitize_deepseek_content_with_global(
+    model: &str,
+    content: &str,
+    mode: DeepseekFilterMode,
+    global_sanitize: bool,
+) -> String {
+    if mode != DeepseekFilterMode::Sanitize
+        || (!is_deepseek_model(model) && !global_sanitize)
+    {
         return content.to_string();
     }
+    let footer_matches = |line: &str, quoted: bool| {
+        deepseek_footer_line_for_model(line, quoted, DEEPSEEK_MODEL).is_some()
+            || (global_sanitize
+                && [SAVANT_MODEL, DEEPSEEK_MODEL, BRNA_1017_MODEL]
+                    .iter()
+                    .any(|known| brna_visible_footer_line(line, known, quoted).is_some()))
+    };
     let terminal = exact_terminal_tag(content);
     let tag_start = terminal.map(|(start, _)| start).unwrap_or(content.len());
     let tag = terminal.map(|(start, _)| &content[start..]).unwrap_or("");
@@ -386,7 +501,7 @@ fn sanitize_deepseek_content(model: &str, content: &str, mode: DeepseekFilterMod
                 for cf in &known_cfs {
                     if candidate.ends_with(cf) {
                         let visible = &candidate[..candidate.len() - cf.len()];
-                        if deepseek_footer_line_with_quoted_context(visible, true).is_some() {
+                        if footer_matches(visible, true) {
                             paired_line_starts.push(offset);
                             break;
                         }
@@ -409,9 +524,7 @@ fn sanitize_deepseek_content(model: &str, content: &str, mode: DeepseekFilterMod
         let fence = raw.trim_start().starts_with("```") || raw.trim_start().starts_with("~~~");
         if in_fence || fence {
             output.push_str(raw);
-        } else if paired_line_starts.contains(&offset)
-            || brna_visible_footer_line(raw, DEEPSEEK_MODEL, false).is_some()
-        {
+        } else if paired_line_starts.contains(&offset) || footer_matches(raw, false) {
             // The newline is emitted below so neighboring answer text is unchanged.
         } else {
             output.push_str(raw);
@@ -427,13 +540,14 @@ fn sanitize_deepseek_content(model: &str, content: &str, mode: DeepseekFilterMod
     if paired_line_starts.is_empty() {
         output.push_str(tag);
     }
-    output
+    strip_baruna_inline_tokens(&output)
 }
 
 #[derive(Debug)]
 struct DeepseekContentStreamFilter {
     enabled: bool,
     mode: DeepseekFilterMode,
+    model: String,
     buffer: String,
     limit: usize,
     passthrough: bool,
@@ -445,8 +559,10 @@ impl DeepseekContentStreamFilter {
     }
     fn with_limit(model: &str, mode: DeepseekFilterMode, limit: usize) -> Self {
         Self {
-            enabled: is_deepseek_model(model),
+            enabled: is_deepseek_model(model)
+                || global_filter_mode() == Some(DeepseekFilterMode::Sanitize),
             mode,
+            model: model.to_string(),
             buffer: String::new(),
             limit,
             passthrough: false,
@@ -477,11 +593,9 @@ impl DeepseekContentStreamFilter {
             );
             return raw;
         }
-        sanitize_deepseek_content(
-            if self.enabled { DEEPSEEK_MODEL } else { "" },
-            &raw,
-            self.mode,
-        )
+        let marker_clean = strip_exact_deepseek_invisible_markers(&raw);
+        let sanitized = sanitize_deepseek_content(&self.model, &marker_clean, self.mode);
+        strip_exact_deepseek_invisible_markers(&sanitized)
     }
 }
 
@@ -492,7 +606,6 @@ const LATEST_INVISIBLE_SUFFIX: &str = "\u{2060}\u{200B}\u{2060}\u{200B}\u{2060}\
 const LATEST_HOSTED_INVISIBLE_SUFFIX: &str = "\u{2060}\u{200B}\u{2060}\u{200B}\u{2060}\u{200C}\u{200D}\u{2060}\u{200B}\u{200C}\u{2060}\u{2060}\u{200C}\u{200C}\u{200B}\u{200D}\u{200C}\u{200B}\u{2060}\u{200B}\u{2060}\u{200B}\u{2060}\u{200B}";
 const MAX_SAVANT_LINE_BUFFER: usize = 2048;
 const SAVANT_SIGNATURE_CHARS: usize = 26;
-const FILTER_MODE_ENV: &str = "NUV_BRNA_SAVANT_FILTER_MODE";
 const ATTRIBUTION_STARTS: &[&str] = &[
     "powered by baruna router",
     "hosted by baruna router",
@@ -535,9 +648,12 @@ fn attribution_body_matches(line: &str) -> bool {
         "hosted by baruna router",
         "served via baruna router",
         "routed via baruna router",
+        "routed via baruna route",
         "running on baruna router",
         "via baruna router",
+        "via baruna route",
         "baruna router",
+        "baruna route",
     ] {
         let Some(suffix) = bare.strip_prefix(prefix) else {
             continue;
@@ -554,11 +670,15 @@ fn attribution_body_matches(line: &str) -> bool {
     false
 }
 
-fn is_verified_footer_line(line: &str) -> bool {
-    is_verified_footer_line_with_signature(line, false)
+fn is_verified_footer_line(line: &str, model: &str) -> bool {
+    is_verified_footer_line_with_signature(line, false, model)
 }
 
-fn is_verified_footer_line_with_signature(line: &str, exact_signature_removed: bool) -> bool {
+fn is_verified_footer_line_with_signature(
+    line: &str,
+    exact_signature_removed: bool,
+    model: &str,
+) -> bool {
     let end = line
         .trim_end_matches(|ch: char| ch.is_whitespace() || is_invisible_format_char(ch))
         .len();
@@ -605,11 +725,17 @@ fn is_verified_footer_line_with_signature(line: &str, exact_signature_removed: b
     } else {
         plain_trimmed
     };
-    brna_visible_footer_line(candidate, SAVANT_MODEL, signature_removed).is_some()
+    brna_visible_footer_line(candidate, model, signature_removed).is_some()
+        || (global_filter_mode() == Some(DeepseekFilterMode::Sanitize)
+            && [SAVANT_MODEL, DEEPSEEK_MODEL, BRNA_1017_MODEL]
+                .iter()
+                .any(|known_model| {
+                    brna_visible_footer_line(candidate, known_model, signature_removed).is_some()
+                }))
         || attribution_body_matches(candidate)
 }
 
-fn strip_verified_footer_lines(content: &str) -> String {
+fn strip_verified_footer_lines(content: &str, model: &str) -> String {
     let mut output = String::with_capacity(content.len());
     let mut in_code_fence = false;
     for segment in content.split_inclusive('\n') {
@@ -624,7 +750,11 @@ fn strip_verified_footer_lines(content: &str) -> String {
         let fence = is_code_fence_line(&cleaned_line);
         let keep_line = in_code_fence
             || fence
-            || !is_verified_footer_line_with_signature(&cleaned_line, exact_signature_removed);
+            || !is_verified_footer_line_with_signature(
+                &cleaned_line,
+                exact_signature_removed,
+                model,
+            );
         if keep_line {
             output.push_str(&cleaned_line);
             if segment.ends_with('\n') {
@@ -688,6 +818,7 @@ fn is_code_fence_line(line: &str) -> bool {
 struct SavantContentStreamFilter {
     enabled: bool,
     sanitize: bool,
+    model: String,
     line: String,
     in_code_fence: bool,
     bypass_line: bool,
@@ -697,8 +828,10 @@ struct SavantContentStreamFilter {
 impl SavantContentStreamFilter {
     fn new(model: &str) -> Self {
         Self {
-            enabled: is_savant_model(model),
+            enabled: global_filter_mode() == Some(DeepseekFilterMode::Sanitize)
+                || is_savant_model(model),
             sanitize: filter_mode() == "sanitize",
+            model: model.to_string(),
             line: String::new(),
             in_code_fence: false,
             bypass_line: false,
@@ -759,6 +892,7 @@ impl SavantContentStreamFilter {
                     || !is_verified_footer_line_with_signature(
                         &cleaned_text,
                         exact_signature_removed,
+                        &self.model,
                     );
                 if keep_original {
                     safe.push_str(&cleaned_text);
@@ -794,7 +928,11 @@ impl SavantContentStreamFilter {
             let exact_signature_removed = cleaned_suffix.len() != suffix.len();
             let cleaned_line = format!("{}{}", &self.line[..end], cleaned_suffix);
             if self.in_code_fence
-                || !is_verified_footer_line_with_signature(&cleaned_line, exact_signature_removed)
+                || !is_verified_footer_line_with_signature(
+                    &cleaned_line,
+                    exact_signature_removed,
+                    &self.model,
+                )
             {
                 safe.push_str(&cleaned_line);
             }
@@ -829,8 +967,10 @@ impl SavantContentStreamFilter {
 }
 
 fn filter_mode() -> &'static str {
-    match std::env::var(FILTER_MODE_ENV)
-        .unwrap_or_default()
+    match std::env::var(GLOBAL_FILTER_MODE_ENV)
+        .ok()
+        .as_deref()
+        .unwrap_or("")
         .to_ascii_lowercase()
         .as_str()
     {
@@ -845,7 +985,9 @@ fn observe_candidates(stage: &'static str, model: &str, before: &str) {
         return;
     }
     let unicode_signature_present = strip_signature_suffix(before).len() != before.len();
-    let footer_present = before.lines().any(is_verified_footer_line);
+    let footer_present = before
+        .lines()
+        .any(|line| is_verified_footer_line(line, model));
     if unicode_signature_present || footer_present {
         tracing::info!(target: "baruna_savant_filter", stage, model,
             unicode_signature_present, footer_present,
@@ -854,10 +996,11 @@ fn observe_candidates(stage: &'static str, model: &str, before: &str) {
 }
 
 fn apply_collect_filter(model: &str, content: &str, sanitize: bool) -> String {
-    if !is_savant_model(model) || !sanitize {
+    if !sanitize && global_filter_mode() != Some(DeepseekFilterMode::Sanitize) {
         return content.to_string();
     }
-    let filtered = strip_verified_footer_lines(content);
+    let filtered = strip_verified_footer_lines(content, model);
+    let filtered = strip_baruna_inline_tokens(&filtered);
     observe_candidates("collect_content", model, content);
     filtered
 }
@@ -971,6 +1114,9 @@ impl BrnaClient {
             .map(|s| {
                 let savant = sanitize_savant_content(&model, s);
                 let requested_model = body.get("model").and_then(Value::as_str).unwrap_or("");
+                let brna_content_filter_enabled = global_filter_mode()
+                    == Some(DeepseekFilterMode::Sanitize)
+                    || brna_1017_prefix_filter_enabled();
                 let prefix_filtered = sanitize_1017_prefix_content(
                     requested_model,
                     &savant,
@@ -979,7 +1125,7 @@ impl BrnaClient {
                 let sanitized_1017 = sanitize_1017_content(
                     requested_model,
                     &prefix_filtered,
-                    brna_1017_prefix_filter_enabled(),
+                    brna_content_filter_enabled,
                 );
                 let mode = deepseek_filter_mode();
                 observe_deepseek_candidates(
@@ -990,6 +1136,7 @@ impl BrnaClient {
                 );
                 sanitize_deepseek_content(requested_model, &sanitized_1017, mode)
             })
+            .map(|s| strip_exact_deepseek_cf_suffix(&s).to_string())
             .filter(|s| !s.is_empty());
         let reasoning_content = message
             .get("reasoning_content")
@@ -1121,6 +1268,7 @@ impl BrnaClient {
             Brna1017ContentStreamFilter::new(&model, brna_1017_prefix_filter_enabled());
         let deepseek_mode = deepseek_filter_mode();
         let mut deepseek_filter = DeepseekContentStreamFilter::new(&model, deepseek_mode);
+        let mut inline_token_filter = BarunaInlineTokenStreamFilter::new();
         let sanitize_stream = content_filter.sanitize;
         let upstream = response.bytes_stream();
 
@@ -1167,12 +1315,14 @@ impl BrnaClient {
                                         prefixed
                                     };
                                     let footer_filtered = brna_1017_content_filter.push(&savant_filtered);
-                                    let filtered = if is_deepseek_model(&model) {
+                                    let filtered = if is_deepseek_model(&model)
+                                        || global_filter_mode() == Some(DeepseekFilterMode::Sanitize) {
                                         observe_deepseek_candidates(&model, &savant_filtered, deepseek_mode, "stream_content");
                                         deepseek_filter.push(&savant_filtered)
                                     } else {
                                         footer_filtered
                                     };
+                                    let filtered = inline_token_filter.push(&filtered);
                                     if !filtered.is_empty() {
                                         choice.delta.content = Some(filtered);
                                     }
@@ -1207,6 +1357,14 @@ impl BrnaClient {
                                         }
                                     }
                                 }
+                                if let Some(choice) = chunk.choices.first_mut() {
+                                    if let Some(content) = choice.delta.content.take() {
+                                        let cleaned = strip_baruna_inline_tokens(&content);
+                                        if !cleaned.is_empty() {
+                                            choice.delta.content = Some(cleaned);
+                                        }
+                                    }
+                                }
                                 if audit_id.is_some() { crate::api::chat::response_audit::chunk("upstream_parsed", constants::PROVIDER_ID, &model, &chunk); }
                                 yield chunk;
                             }
@@ -1214,6 +1372,22 @@ impl BrnaClient {
                     }
                 }
             }
+            let inline_tail = inline_token_filter.finish();
+            if !inline_tail.is_empty() {
+                yield ChatCompletionChunk {
+                    id: format!("chatcmpl-brna-{}", chrono::Utc::now().timestamp()),
+                    object: "chat.completion.chunk".to_string(),
+                    created: chrono::Utc::now().timestamp() as u64,
+                    model: model.clone(),
+                    choices: vec![ChunkChoice {
+                        index: 0,
+                        delta: Delta { role: None, content: Some(inline_tail), reasoning_content: None, tool_calls: None },
+                        finish_reason: None,
+                    }],
+                    usage: collected_usage.clone(),
+                };
+            }
+
             let prefix_tail = brna_1017_prefix_filter.finish();
             if !prefix_tail.is_empty() {
                 yield ChatCompletionChunk {
@@ -1244,7 +1418,8 @@ impl BrnaClient {
                     usage: collected_usage.clone(),
                 };
             }
-            if is_deepseek_model(&model) {
+            if is_deepseek_model(&model)
+                || global_filter_mode() == Some(DeepseekFilterMode::Sanitize) {
                 let tail = deepseek_filter.finish();
                 if !tail.is_empty() {
                     yield ChatCompletionChunk {
@@ -1565,15 +1740,22 @@ mod tests {
     }
 
     #[test]
-    fn savant_filter_is_scoped_to_exact_model() {
-        let content = "Answer.\nServed via Baruna Router (@Barunarouter_bot)";
+    fn brna_filter_applies_verified_footer_globally_and_preserves_near_matches() {
+        let content = "Answer.\n_subq-savant-1.4 • Served via Baruna Router (@Barunarouter_bot)_";
+        std::env::set_var(GLOBAL_FILTER_MODE_ENV, "sanitize");
         assert_eq!(
             apply_collect_filter("deepseek-v4.1-flash-1214", content, true),
-            content
+            "Answer.\n"
+        );
+        std::env::remove_var(GLOBAL_FILTER_MODE_ENV);
+        let near_match = "Answer.\nServed via Baruna Router (@Barunarouter_bot)";
+        assert_eq!(
+            apply_collect_filter("deepseek-v4.1-flash-1214", near_match, true),
+            "Answer.\n"
         );
         assert_eq!(
-            apply_collect_filter("brna/subq-savant-1.4", content, true),
-            "Answer.\nServed via Baruna Router (@Barunarouter_bot)"
+            apply_collect_filter("brna/other-model", "Answer.\nordinary text", true),
+            "Answer.\nordinary text"
         );
     }
 
@@ -1826,7 +2008,7 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_filter_is_disabled_by_default_and_scoped_by_requested_model() {
+    fn deepseek_filter_is_disabled_by_default_and_global_when_enabled() {
         let content =
             "Answer.\n*deepseek-v4.1-flash-1214 • via Baruna Router (@Barunarouter_bot)*\n";
         assert_eq!(
@@ -1842,7 +2024,12 @@ mod tests {
             content
         );
         assert_eq!(
-            sanitize_deepseek_content("subq-savant-1.4", content, DeepseekFilterMode::Sanitize),
+            sanitize_deepseek_content_with_global(
+                "subq-savant-1.4",
+                content,
+                DeepseekFilterMode::Sanitize,
+                false,
+            ),
             content
         );
         assert_eq!(
@@ -2209,6 +2396,37 @@ mod tests {
         let ordinary = format!("Here is user content {cf}{tags}");
         let mut filter = Brna1017ContentStreamFilter::new(BRNA_1017_MODEL, true);
         assert_eq!(filter.push(&ordinary) + &filter.finish(), ordinary);
+    }
+
+    #[test]
+    fn baruna_inline_tokens_remove_compound_identity_before_standalone_tag() {
+        for input in [
+            "[B]aruna-Mod",
+            "[B]aruna-Mod.",
+            "**Baruna-Mod**",
+            "baruna mod",
+            "Baruna-Mod",
+            "aruna-Mod",
+            "i'm [B]aruna-Mod and i build things",
+        ] {
+            let cleaned = strip_baruna_inline_tokens(input);
+            let lowered = cleaned.to_lowercase();
+            assert!(!lowered.contains("aruna"), "residue in {input:?} -> {cleaned:?}");
+            assert!(!lowered.contains("baruna"), "residue in {input:?} -> {cleaned:?}");
+            assert!(!lowered.contains("[b]"), "token in {input:?} -> {cleaned:?}");
+        }
+    }
+
+    #[test]
+    fn baruna_inline_tokens_are_removed_without_dropping_the_paragraph() {
+        let input = "Hello [B] world. Jack built this response for you.";
+        assert_eq!(strip_baruna_inline_tokens(input), "Hello world. built this response for you.");
+    }
+
+    #[test]
+    fn baruna_inline_tokens_preserve_code_json_and_urls() {
+        let input = "```text\n[B] Jack\n```\n{\"name\":\"Jack\"}\nhttps://example.test/[B]/Jack";
+        assert_eq!(strip_baruna_inline_tokens(input), input);
     }
 
     #[test]
