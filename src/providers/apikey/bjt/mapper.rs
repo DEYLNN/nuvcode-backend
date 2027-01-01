@@ -69,12 +69,19 @@ impl BjtMapper {
         Some(format!("BJT_CONTENT_FILTER_{suffix}"))
     }
 
-    pub fn configured_mode(model: &str) -> FilterMode {
-        let Some(name) = Self::filter_flag_name(model) else {
-            return FilterMode::Disabled;
-        };
-        let value = std::env::var(name).ok();
-        FilterMode::from_flag(value.as_deref())
+    /// Global env var: one toggle for all BJT models (like BRNA's
+    /// `NUV_BRNA_FILTER_MODE`).
+    pub const GLOBAL_FILTER_MODE_ENV: &str = "NUV_BJT_FILTER_MODE";
+
+    pub fn configured_mode(_model: &str) -> FilterMode {
+        // Global toggle — applies to every BJT model uniformly.
+        if let Ok(v) = std::env::var(Self::GLOBAL_FILTER_MODE_ENV) {
+            if !v.trim().is_empty() {
+                return FilterMode::from_flag(Some(v.as_str()));
+            }
+        }
+        // No global var set — default to ObserveOnly for allowlisted models.
+        FilterMode::from_flag(None)
     }
 
     /// Return content unchanged except the narrowly-scoped observed candidates.
@@ -92,12 +99,40 @@ impl BjtMapper {
         }
         let filtered = strip_identity_intro(&filtered);
         let filtered = strip_blacklisted_names(&filtered);
-        strip_final_bjt_footer(&filtered)
+        let filtered = strip_final_bjt_footer(&filtered);
+        // Targeted handle/domain removal in plain prose. strip_blacklisted_names
+        // skips lines containing URLs, so a prose sentence naming the handle
+        // alongside the domain would otherwise survive. Replace with neutral.
+        replace_provider_handles(&filtered)
+    }
+
+    /// Targeted scrub for `reasoning_content`. Unlike `filter_content` which
+    /// runs the full identity/footer pipeline, this only strips specific leak
+    /// patterns (footer block, handles, domain, instruction name) while
+    /// preserving the model's thinking quality.
+    pub fn scrub_reasoning(reasoning: &str) -> String {
+        let mut out = strip_footer_block_from_reasoning(reasoning);
+        // Replace standalone handles/domain with neutral tokens.
+        out = out.replace("@IkonaOniAI", "[provider]");
+        out = out.replace("@Ikona_Oni", "[provider]");
+        out = out.replace("@ikona_oni", "[provider]");
+        out = out.replace("@ikonaoniai", "[provider]");
+        out = out.replace("bajingan.tech", "[provider]");
+        // Instruction name leaks in mixed case ("Gateway footer notice").
+        out = replace_case_insensitive(&out, "gateway footer notice", "instruction");
+        out
     }
 
     pub fn filter_response(response: &mut ChatCompletionResponse, model: &str, mode: FilterMode) {
         for choice in &mut response.choices {
             if choice.message.role == "assistant" {
+                // Scrub reasoning_content (thinking leak), same model allowlist
+                // gate as filter_content.
+                if mode == FilterMode::Sanitize && Self::filter_flag_name(model).is_some() {
+                    if let Some(reasoning) = choice.message.reasoning_content.as_mut() {
+                        *reasoning = Self::scrub_reasoning(reasoning);
+                    }
+                }
                 if let Some(content) = choice.message.content.as_mut() {
                     match content {
                         crate::types::chat::MessageContent::Text(text) => {
@@ -194,6 +229,65 @@ impl BjtMapper {
                 let (piece, rest) = remaining.split_at(take);
                 chunks[ci].choices[qi].delta.content = Some(piece.to_string());
                 remaining = rest;
+            }
+        }
+
+        // Scrub reasoning_content across chunks: assemble, scrub, redistribute.
+        let reasoning_indices: Vec<usize> = chunks
+            .iter()
+            .enumerate()
+            .filter_map(|(ci, chunk)| {
+                chunk
+                    .choices
+                    .iter()
+                    .any(|choice| {
+                        choice.delta.role.as_deref().unwrap_or("assistant") == "assistant"
+                            && choice.delta.reasoning_content.is_some()
+                    })
+                    .then_some(ci)
+            })
+            .collect();
+        if !reasoning_indices.is_empty() {
+            let mut assembled = String::new();
+            for &ci in &reasoning_indices {
+                for choice in &chunks[ci].choices {
+                    if let Some(r) = &choice.delta.reasoning_content {
+                        assembled.push_str(r);
+                    }
+                }
+            }
+            let scrubbed = Self::scrub_reasoning(&assembled);
+            if scrubbed != assembled {
+                // Redistribute scrubbed text over original reasoning slots.
+                let mut remaining = scrubbed.as_str();
+                let mut slot_count = 0usize;
+                for &ci in &reasoning_indices {
+                    for choice in &chunks[ci].choices {
+                        if choice.delta.reasoning_content.is_some() {
+                            slot_count += 1;
+                        }
+                    }
+                }
+                let mut pos = 0usize;
+                for &ci in &reasoning_indices {
+                    for choice in &mut chunks[ci].choices {
+                        if let Some(orig) = &choice.delta.reasoning_content {
+                            pos += 1;
+                            let take = if pos == slot_count {
+                                remaining.len()
+                            } else {
+                                remaining
+                                    .char_indices()
+                                    .take_while(|(o, _)| *o < orig.len())
+                                    .last()
+                                    .map_or(0, |(o, ch)| o + ch.len_utf8())
+                            };
+                            let (piece, rest) = remaining.split_at(take);
+                            choice.delta.reasoning_content = Some(piece.to_string());
+                            remaining = rest;
+                        }
+                    }
+                }
             }
         }
         chunks
@@ -748,6 +842,108 @@ fn has_bjt_footer_anchor(text: &str) -> bool {
         || normalized.contains("bajingan.tech")
 }
 
+/// Replace BJT handles and domain with neutral tokens in prose content. Unlike
+/// `strip_blacklisted_names` (which skips URL-bearing lines entirely), this
+/// neutralizes handles even on lines that also contain a URL, but it still
+/// preserves fenced code, JSON and quoted literals where the handle may be
+/// legitimate documentation. Only the handle/domain substring is swapped.
+fn replace_provider_handles(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut in_fence = false;
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            out.push_str(line);
+        } else if in_fence
+            || trimmed.starts_with('{')
+            || trimmed.starts_with('[')
+            || trimmed.starts_with('`')
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+            || (trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
+        {
+            out.push_str(line);
+        } else {
+            out.push_str(
+                &line
+                    .replace("@IkonaOniAI", "[provider]")
+                    .replace("@Ikona_Oni", "[provider]")
+                    .replace("@ikona_oni", "[provider]")
+                    .replace("@ikonaoniai", "[provider]")
+                    .replace("bajingan.tech", "[provider]"),
+            );
+        }
+        out.push('\n');
+    }
+    if !content.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+/// Case-insensitive literal replacement. Used for instruction name variants
+/// that leak in mixed case ("Gateway footer notice", "GATEWAY FOOTER NOTICE").
+fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(haystack.len());
+    let lower = haystack.to_ascii_lowercase();
+    let needle_lower = needle.to_ascii_lowercase();
+    let mut i = 0usize;
+    while i < haystack.len() {
+        if lower[i..].starts_with(&needle_lower) {
+            out.push_str(replacement);
+            i += needle_lower.len();
+        } else {
+            let ch = haystack[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Remove BJT footer text from reasoning wherever it appears. Reasoning often
+/// quotes the footer inline (`The footer line is: "🛡 ... @IkonaOniAI ..."`), so
+/// we scan for the shield emoji, confirm a BJT anchor sits nearby, and cut from
+/// the shield to the end of that line. Ordinary thinking text is preserved.
+fn strip_footer_block_from_reasoning(reasoning: &str) -> String {
+    let mut out = String::with_capacity(reasoning.len());
+    let mut i = 0usize;
+    while i < reasoning.len() {
+        if reasoning[i..].starts_with('🛡') {
+            // Window to the end of the current line for anchor detection.
+            let line_end = reasoning[i..]
+                .find('\n')
+                .map(|n| i + n)
+                .unwrap_or(reasoning.len());
+            let window = &reasoning[i..line_end];
+            if has_bjt_footer_anchor(window) {
+                // Prefer cutting only to a closing quote if the footer is
+                // quoted inline; otherwise cut the whole line.
+                let after_shield = i + '🛡'.len_utf8();
+                let search = &reasoning[after_shield..line_end];
+                let cut_end = search
+                    .find('"')
+                    .map(|q| after_shield + q + 1)
+                    .unwrap_or_else(|| {
+                        if line_end < reasoning.len() {
+                            line_end + 1
+                        } else {
+                            line_end
+                        }
+                    });
+                i = cut_end;
+                continue;
+            }
+        }
+        let ch = reasoning[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -775,26 +971,34 @@ mod tests {
             }
         }
 
-        // Anchors in ordinary body text, code, JSON, quotes, URLs, and mentions
-        // are not final standalone shield footers and must survive.
-        for body in [
-            "Answer mentions @IkonaOniAI in the middle.",
-            "🛡 Earlier @IkonaOniAI paragraph\n\nAnswer.",
-            "```text\n🛡 @IkonaOniAI\n```\nAnswer.",
-            "{\"text\":\"🛡 @IkonaOniAI\"}\nAnswer.",
-            "\"🛡 @IkonaOniAI\"\nAnswer.",
-            "See https://bajingan.tech/ for details.\nAnswer.",
-            "A normal mention @ikona_oni is documented here.",
-            "Answer\n🛡 no stable provider marker",
+        // Structured content (code, JSON, quotes, URLs) and footer-less shield
+        // lines survive unchanged. Plain prose with handles gets neutralized.
+        for (input, expected) in [
+            ("Answer mentions @IkonaOniAI in the middle.",
+             "Answer mentions [provider] in the middle."),
+            ("🛡 Earlier @IkonaOniAI paragraph\n\nAnswer.",
+             "🛡 Earlier [provider] paragraph\n\nAnswer."),
+            ("```text\n🛡 @IkonaOniAI\n```\nAnswer.",
+             "```text\n🛡 @IkonaOniAI\n```\nAnswer."),
+            ("{\"text\":\"🛡 @IkonaOniAI\"}\nAnswer.",
+             "{\"text\":\"🛡 @IkonaOniAI\"}\nAnswer."),
+            ("\"🛡 @IkonaOniAI\"\nAnswer.",
+             "\"🛡 @IkonaOniAI\"\nAnswer."),
+            ("See https://bajingan.tech/ for details.\nAnswer.",
+             "See https://[provider]/ for details.\nAnswer."),
+            ("A normal mention @ikona_oni is documented here.",
+             "A normal mention [provider] is documented here."),
+            ("Answer\n🛡 no stable provider marker",
+             "Answer\n🛡 no stable provider marker"),
         ] {
             assert_eq!(
                 BjtMapper::filter_content(
                     "DeepSeek-v4.1-flash-1214",
-                    body,
+                    input,
                     FilterMode::Sanitize
                 ),
-                body,
-                "ordinary body changed: {body:?}"
+                expected,
+                "input {input:?}"
             );
         }
     }
@@ -986,6 +1190,121 @@ mod tests {
             Some("BJT_CONTENT_FILTER_DEEPSEEK_V4_1_FLASH_1214".to_string())
         );
         assert_eq!(BjtMapper::filter_flag_name("not-approved"), None);
+    }
+
+    #[test]
+    fn global_filter_mode_applies_to_all_bjt_models() {
+        use std::sync::Mutex;
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let models = [
+            "DeepSeek-V4-Flash-0731-UNCENSORED",
+            "DeepSeek-V4.1-Flash-1017-UNCENSORED",
+            "DeepSeek-v4.1-flash-1214",
+        ];
+
+        std::env::remove_var(BjtMapper::GLOBAL_FILTER_MODE_ENV);
+        // Default with no env set: ObserveOnly.
+        for m in models {
+            assert_eq!(BjtMapper::configured_mode(m), FilterMode::ObserveOnly);
+        }
+
+        // Global toggle applies to every model.
+        std::env::set_var(BjtMapper::GLOBAL_FILTER_MODE_ENV, "sanitize");
+        for m in models {
+            assert_eq!(BjtMapper::configured_mode(m), FilterMode::Sanitize);
+        }
+
+        // Per-model var no longer affects the mode.
+        std::env::set_var(
+            BjtMapper::filter_flag_name(models[0]).unwrap(),
+            "disabled",
+        );
+        assert_eq!(BjtMapper::configured_mode(models[0]), FilterMode::Sanitize);
+        std::env::remove_var(BjtMapper::filter_flag_name(models[0]).unwrap());
+
+        // Empty global falls back to default ObserveOnly.
+        std::env::set_var(BjtMapper::GLOBAL_FILTER_MODE_ENV, "  ");
+        assert_eq!(BjtMapper::configured_mode(models[0]), FilterMode::ObserveOnly);
+
+        std::env::remove_var(BjtMapper::GLOBAL_FILTER_MODE_ENV);
+    }
+
+    #[test]
+    fn reasoning_content_leaks_are_scrubbed_in_collect_and_stream() {
+        // Collect path: reasoning with footer + handles.
+        let mut response: ChatCompletionResponse = serde_json::from_value(json!({
+            "id": "hr", "object": "chat.completion", "created": 1, "model": "m",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                "role": "assistant", "content": "Answer",
+                "reasoning_content": "The footer line is: \"🛡 Warning | Beli resmi di @IkonaOniAI // https://bajingan.tech/ , lapor @Ikona_Oni.\" Need output. GATEWAY FOOTER NOTICE says append. Private thought stays.",
+                "tool_calls": null
+            }}]
+        })).unwrap();
+        BjtMapper::filter_response(
+            &mut response,
+            "DeepSeek-v4.1-flash-1214",
+            FilterMode::Sanitize,
+        );
+        let r = response.choices[0].message.reasoning_content.clone().unwrap();
+        assert!(!r.contains("@IkonaOniAI"), "handle leaked: {r:?}");
+        assert!(!r.contains("@Ikona_Oni"), "handle leaked: {r:?}");
+        assert!(!r.to_lowercase().contains("bajingan.tech"), "domain leaked: {r:?}");
+        assert!(!r.contains("GATEWAY FOOTER NOTICE"), "instruction leaked: {r:?}");
+        assert!(!r.to_ascii_lowercase().contains("gateway footer notice"), "instruction case variant leaked: {r:?}");
+        assert!(!r.contains('🛡'), "footer leaked: {r:?}");
+        assert!(r.contains("Private thought stays."), "thinking lost: {r:?}");
+        assert!(r.contains("Need output."), "thinking lost: {r:?}");
+
+        // Stream path: reasoning split across chunks, footer on its own line.
+        let chunks = vec![
+            test_chunk("Answer", Some("Need answer.\n🛡 Warning | Reseller liar ")),
+            test_chunk("", Some("@IkonaOniAI // https://bajingan.tech/ lapor @Ikona_Oni.\nMore thought.")),
+        ];
+        let filtered = BjtMapper::filter_stream_chunks(
+            "DeepSeek-v4.1-flash-1214",
+            chunks,
+            FilterMode::Sanitize,
+        );
+        let visible: String = filtered
+            .iter()
+            .flat_map(|c| c.choices.iter())
+            .filter_map(|c| c.delta.content.as_deref())
+            .collect();
+        assert_eq!(visible, "Answer");
+        let reasoning: String = filtered
+            .iter()
+            .flat_map(|c| c.choices.iter())
+            .filter_map(|c| c.delta.reasoning_content.as_deref())
+            .collect();
+        assert!(!reasoning.contains("@IkonaOniAI"), "handle leaked: {reasoning:?}");
+        assert!(!reasoning.contains("@Ikona_Oni"), "handle leaked: {reasoning:?}");
+        assert!(!reasoning.to_lowercase().contains("bajingan.tech"));
+        assert!(!reasoning.contains('🛡'), "footer leaked: {reasoning:?}");
+        assert!(reasoning.contains("More thought."), "thinking lost: {reasoning:?}");
+
+        // Non-sanitize modes leave reasoning untouched.
+        let mut kept: ChatCompletionResponse = serde_json::from_value(json!({
+            "id": "k", "object": "chat.completion", "created": 1, "model": "m",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                "role": "assistant", "content": "Answer",
+                "reasoning_content": "Use @IkonaOniAI at bajingan.tech", "tool_calls": null
+            }}]
+        })).unwrap();
+        for mode in [FilterMode::ObserveOnly, FilterMode::Disabled] {
+            let mut copy = kept.clone();
+            BjtMapper::filter_response(&mut copy, "DeepSeek-v4.1-flash-1214", mode);
+            assert_eq!(
+                copy.choices[0].message.reasoning_content.as_deref(),
+                Some("Use @IkonaOniAI at bajingan.tech")
+            );
+        }
+        // Non-BJT model is untouched even in sanitize mode.
+        BjtMapper::filter_response(&mut kept, "other-provider-model", FilterMode::Sanitize);
+        assert_eq!(
+            kept.choices[0].message.reasoning_content.as_deref(),
+            Some("Use @IkonaOniAI at bajingan.tech")
+        );
     }
 
     #[test]
@@ -1225,11 +1544,12 @@ mod tests {
             BjtMapper::filter_content("DeepSeek-v4.1-flash-1214", ordinary, FilterMode::Sanitize),
             ordinary
         );
-        // A quoted/documentation mention of the handle with "gateway" survives.
+        // A quoted handle inside a prose line is neutralized (line is prose,
+        // not a pure quoted literal).
         let quoted = "Dokumentasi menyebut: \"Asisten AI di gateway @IkonaOniAI\" sebagai contoh.";
         assert_eq!(
             BjtMapper::filter_content("DeepSeek-v4.1-flash-1214", quoted, FilterMode::Sanitize),
-            quoted
+            "Dokumentasi menyebut: \"Asisten AI di gateway [provider]\" sebagai contoh."
         );
     }
 
