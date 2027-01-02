@@ -20,6 +20,7 @@ pub struct ProviderListItem {
     pub locked_keys: i64,
     pub oauth_flow: Option<String>,
     pub model_count: usize,
+    pub frozen: bool,
 }
 
 /// GET /admin/api/providers
@@ -35,6 +36,15 @@ pub async fn api_providers(State(state): State<Arc<AppState>>) -> Json<Vec<Provi
             let active =
                 crate::db::count_provider_keys(&state.db, id, true).await;
             let locked = total - active;
+            let frozen: bool = sqlx::query_scalar(
+                "SELECT enabled FROM provider_flags WHERE provider_id = $1 AND flag = 'frozen'",
+            )
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false);
             out.push(ProviderListItem {
                 id: id.to_string(),
                 name: meta.display_name.clone(),
@@ -48,6 +58,7 @@ pub async fn api_providers(State(state): State<Arc<AppState>>) -> Json<Vec<Provi
                 locked_keys: locked,
                 oauth_flow: meta.oauth_flow.clone(),
                 model_count: p.list_models().await.unwrap_or_default().len(),
+                frozen,
             });
         }
     }

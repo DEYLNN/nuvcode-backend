@@ -49,6 +49,12 @@ pub async fn api_get_flags(
         all_flags.push(json!({ "flag": "uncensored", "enabled": false }));
     }
 
+    // Always show frozen flag even if not in DB yet (default false)
+    let has_frozen = all_flags.iter().any(|f| f["flag"] == "frozen");
+    if !has_frozen {
+        all_flags.push(json!({ "flag": "frozen", "enabled": false }));
+    }
+
     Json(json!({ "provider_id": provider_id, "flags": all_flags }))
 }
 
@@ -62,7 +68,7 @@ pub async fn api_toggle_flag(
     let flag = body.flag.trim().to_lowercase();
 
     // Only allow known flags
-    if !matches!(flag.as_str(), "uncensored") {
+    if !matches!(flag.as_str(), "uncensored" | "frozen") {
         return Json(json!({ "error": format!("Unknown flag: {}", flag) }));
     }
 

@@ -137,6 +137,16 @@ pub async fn api_provider_detail(
         .flatten()
         .unwrap_or(false);
 
+        let frozen_enabled: bool = sqlx::query_scalar(
+            "SELECT enabled FROM provider_flags WHERE provider_id = $1 AND flag = 'frozen'",
+        )
+        .bind(&provider_id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+
         Json(serde_json::json!({
             "id": provider_id,
             "display_name": meta.display_name,
@@ -152,6 +162,7 @@ pub async fn api_provider_detail(
             "oauth_flow": meta.oauth_flow,
             "description": "",
             "uncensored": uncensored_enabled,
+            "frozen": frozen_enabled,
             "models": models,
             "keys": keys,
         }))

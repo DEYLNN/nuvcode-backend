@@ -196,6 +196,13 @@ async fn chat_completions(
         provider_id
     );
 
+    // ── Provider freeze gate ──
+    // A frozen provider returns 503 immediately, before any key is picked.
+    // This lets an operator pause a provider with thousands of keys in one
+    // click instead of deactivating keys one-by-one (the key admin UI caps
+    // bulk-select at 50).
+    crate::services::freeze::ensure_not_frozen(&state.db, &provider_id).await?;
+
     // ── Local image gate ──
     // Provider-level capability, not per-model metadata: a provider whose
     // upstream always rejects images declares `accepts_images() == false` and we

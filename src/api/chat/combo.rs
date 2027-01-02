@@ -538,6 +538,18 @@ pub(crate) async fn handle_combo_request(
 
         tracing::info!("COMBO: sending to provider model={}", tier_req.model);
 
+        // Honour the provider freeze switch for combo tiers too.
+        if let Err(e) = crate::services::freeze::ensure_not_frozen(&state.db, &provider_id).await {
+            tracing::warn!(
+                "COMBO: tier[{}] provider={} frozen, skipping: {}",
+                idx,
+                provider_id,
+                e
+            );
+            last_error = Some(e);
+            continue;
+        }
+
         match provider.chat_completion(tier_req).await {
             Ok(result) => {
                 tracing::info!("COMBO: tier[{}] OK from provider={}", idx, provider_id);
@@ -763,6 +775,19 @@ pub(crate) async fn handle_combo_request_stream(
 
         // provider_id goes in the provider_id slot (usage attribution); the full
         // tier id ("bjt/model") is the model column.
+
+        // Honour the provider freeze switch for combo tiers too.
+        if let Err(e) = crate::services::freeze::ensure_not_frozen(&state.db, &provider_id).await {
+            tracing::warn!(
+                "COMBO STREAM: tier[{}] provider={} frozen, skipping: {}",
+                idx,
+                provider_id,
+                e
+            );
+            last_error = Some(e);
+            continue;
+        }
+
         match crate::api::chat::streaming::handle_streaming(
             &state,
             &gw_key,

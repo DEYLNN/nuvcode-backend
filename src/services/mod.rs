@@ -1,5 +1,6 @@
 // Services layer — business logic between API and providers.
 pub mod caveman;
+pub mod freeze;
 pub mod gateway;
 pub mod key_strategy;
 pub mod ponytail;

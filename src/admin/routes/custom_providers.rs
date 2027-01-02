@@ -113,6 +113,7 @@ pub async fn api_list_custom_providers(
             "first_chunk_timeout_secs": r.first_chunk_timeout_secs,
             "stall_timeout_secs": r.stall_timeout_secs,
             "models": mlist, "created_at": r.created_at,
+            "frozen": crate::services::freeze::is_frozen(&state.db, &r.id).await,
         }));
     }
     Json(out)
