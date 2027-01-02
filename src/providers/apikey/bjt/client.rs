@@ -82,6 +82,7 @@ impl BjtClient {
             .map(|s| s.to_string());
         let reasoning_content = message
             .get("reasoning_content")
+            .or_else(|| message.get("reasoning"))
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
@@ -255,6 +256,7 @@ impl BjtClient {
         let delta = choice.get("delta").cloned().unwrap_or_default();
         let reasoning_content = delta
             .get("reasoning_content")
+            .or_else(|| delta.get("reasoning"))
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
         let content = delta

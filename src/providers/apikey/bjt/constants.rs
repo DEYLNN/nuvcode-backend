@@ -28,6 +28,22 @@ pub const MODELS: &[ModelDef] = &[
         id: "DeepSeek-v4.1-flash-1214",
         context_length: 1048576,
     },
+    ModelDef {
+        id: "particle-1",
+        context_length: 1048576,
+    },
+    ModelDef {
+        id: "ling-3.2-flash",
+        context_length: 1048576,
+    },
+    ModelDef {
+        id: "deepseek-v4.1-flash-1214-JAILBREAK",
+        context_length: 1048576,
+    },
+    ModelDef {
+        id: "Deepseek-4.1-flash-JAILBREAK",
+        context_length: 1048576,
+    },
 ];
 
 pub fn provider_spec() -> crate::providers::spec::ProviderSpec {

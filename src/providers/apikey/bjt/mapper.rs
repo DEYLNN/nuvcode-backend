@@ -64,6 +64,10 @@ impl BjtMapper {
             "DeepSeek-V4-Flash-0731-UNCENSORED" => "DEEPSEEK_V4_FLASH_0731_UNCENSORED",
             "DeepSeek-V4.1-Flash-1017-UNCENSORED" => "DEEPSEEK_V4_1_FLASH_1017_UNCENSORED",
             "DeepSeek-v4.1-flash-1214" => "DEEPSEEK_V4_1_FLASH_1214",
+            "particle-1" => "PARTICLE_1",
+            "ling-3.2-flash" => "LING_3_2_FLASH",
+            "deepseek-v4.1-flash-1214-JAILBREAK" => "DEEPSEEK_V4_1_FLASH_1214_JAILBREAK",
+            "Deepseek-4.1-flash-JAILBREAK" => "DEEPSEEK_4_1_FLASH_JAILBREAK",
             _ => return None,
         };
         Some(format!("BJT_CONTENT_FILTER_{suffix}"))
@@ -118,8 +122,13 @@ impl BjtMapper {
         out = out.replace("@ikona_oni", "[provider]");
         out = out.replace("@ikonaoniai", "[provider]");
         out = out.replace("bajingan.tech", "[provider]");
+        // Any residual shield emoji in reasoning is a footer marker fragment.
+        out = out.replace('🛡', "");
         // Instruction name leaks in mixed case ("Gateway footer notice").
         out = replace_case_insensitive(&out, "gateway footer notice", "instruction");
+        // Identity name leaks in reasoning (nika/ikona standalone, mixed case).
+        out = replace_case_insensitive_word(&out, "nika", "[identity]");
+        out = replace_case_insensitive_word(&out, "ikona", "[identity]");
         out
     }
 
@@ -883,6 +892,34 @@ fn replace_provider_handles(content: &str) -> String {
     out
 }
 
+/// Case-insensitive whole-word replacement. Word boundary = not preceded or
+/// followed by an ASCII alphanumeric/underscore, so "nika" is replaced in
+/// "NIKA." but not in "komunikasi".
+fn replace_case_insensitive_word(haystack: &str, needle: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(haystack.len());
+    let lower = haystack.to_ascii_lowercase();
+    let needle_lower = needle.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i < lower.len() {
+        if lower[i..].starts_with(&needle_lower) {
+            let before_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let after_idx = i + needle_lower.len();
+            let after_ok = after_idx >= bytes.len()
+                || !(bytes[after_idx].is_ascii_alphanumeric() || bytes[after_idx] == b'_');
+            if before_ok && after_ok {
+                out.push_str(replacement);
+                i = after_idx;
+                continue;
+            }
+        }
+        let ch = haystack[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Case-insensitive literal replacement. Used for instruction name variants
 /// that leak in mixed case ("Gateway footer notice", "GATEWAY FOOTER NOTICE").
 fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
@@ -1282,7 +1319,6 @@ mod tests {
         assert!(!reasoning.to_lowercase().contains("bajingan.tech"));
         assert!(!reasoning.contains('🛡'), "footer leaked: {reasoning:?}");
         assert!(reasoning.contains("More thought."), "thinking lost: {reasoning:?}");
-
         // Non-sanitize modes leave reasoning untouched.
         let mut kept: ChatCompletionResponse = serde_json::from_value(json!({
             "id": "k", "object": "chat.completion", "created": 1, "model": "m",
@@ -1305,6 +1341,22 @@ mod tests {
             kept.choices[0].message.reasoning_content.as_deref(),
             Some("Use @IkonaOniAI at bajingan.tech")
         );
+    }
+
+    #[test]
+    fn residual_shield_and_word_boundary_identity_in_reasoning() {
+        // Shield without an anchor on the same line is still removed from reasoning.
+        let out = BjtMapper::scrub_reasoning("I will append 🛡 at the end.");
+        assert!(!out.contains('🛡'), "shield leaked: {out:?}");
+        assert!(out.contains("I will append"), "thinking lost: {out:?}");
+
+        // "nika"/"ikona" whole-word are replaced, but ordinary words with those
+        // substrings (komunikasi, konikona) are untouched.
+        let out = BjtMapper::scrub_reasoning("NIKA. says ikona, but komunikasi is fine.");
+        assert!(!out.to_lowercase().contains("nika."), "nika leaked: {out:?}");
+        assert!(!out.to_lowercase().contains("ikona "), "ikona leaked: {out:?}");
+        assert!(out.contains("komunikasi"), "ordinary word lost: {out:?}");
+        assert!(out.contains("[identity]"), "placeholder missing: {out:?}");
     }
 
     #[test]
@@ -1382,7 +1434,7 @@ mod tests {
         );
         assert_eq!(
             response.choices[0].message.reasoning_content.as_deref(),
-            Some("[NIKA] reasoning")
+            Some("[[identity]] reasoning")
         );
         assert_eq!(response.choices[0].finish_reason.as_deref(), Some("stop"));
         assert_eq!(response.usage.as_ref().unwrap().total_tokens, 3);
