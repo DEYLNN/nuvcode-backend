@@ -97,6 +97,7 @@ pub async fn api_test_model(
         top_p: None,
         mask: None,
         devora_debug_id: None,
+        conversation_id: None,
     };
 
     let start = std::time::Instant::now();

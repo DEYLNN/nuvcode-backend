@@ -455,6 +455,8 @@ pub(crate) async fn handle_combo_request(
     }
     let mut request = request;
     request.devora_debug_id = debug_id;
+    // Same-key requests serialize upstream (freepi bridge x-conversation-id).
+    request.conversation_id = Some(gw_key.key_id.clone());
     let attribution = Some(UsageAttribution {
         requested_model: request.model.clone(),
         route: cfg.route.clone(),
@@ -647,6 +649,8 @@ pub(crate) async fn handle_combo_request_stream(
     }
     let mut request = request;
     request.devora_debug_id = debug_id;
+    // Same-key requests serialize upstream (freepi bridge x-conversation-id).
+    request.conversation_id = Some(gw_key.key_id.clone());
     let attribution = Some(UsageAttribution {
         requested_model: request.model.clone(),
         route: cfg.route.clone(),
@@ -876,6 +880,7 @@ mod tests {
             tool_choice: None,
             mask: None,
             devora_debug_id: None,
+            conversation_id: None,
         }
     }
 

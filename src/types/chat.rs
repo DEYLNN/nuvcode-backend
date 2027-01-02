@@ -34,6 +34,12 @@ pub struct ChatCompletionRequest {
     /// Never serialized; `None` leaves all providers and routes unchanged.
     #[serde(skip)]
     pub devora_debug_id: Option<String>,
+    /// Runtime-only conversation ID for providers that need per-conversation
+    /// serialization (e.g. freepi bridge `x-conversation-id`). Never serialized.
+    /// Set by the dispatch layer from the gateway key ID so same-key requests
+    /// are serialized by the upstream bridge, reducing 409 conflicts.
+    #[serde(skip)]
+    pub conversation_id: Option<String>,
 }
 
 // ── Multimodal message content ──

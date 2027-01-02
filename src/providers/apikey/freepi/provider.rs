@@ -138,6 +138,8 @@ impl Provider for FrpProvider {
     ) -> Result<ChatResult, GatewayError> {
         reject_images(&request)?;
         let body = self.mapper.build_body(&request, false);
+        // Per-conversation serialization hint for the freepi bridge.
+        let conversation_id = request.conversation_id.clone();
         let mut failed: Vec<FailedKeyAttempt> = Vec::new();
         let mut excluded: Vec<String> = Vec::new();
         let mut last_error: Option<String> = None;
@@ -164,7 +166,7 @@ impl Provider for FrpProvider {
                     continue;
                 }
             };
-            match self.client.send_collect(body.clone(), &cred).await {
+            match self.client.send_collect(body.clone(), &cred, conversation_id.as_deref()).await {
                 Ok(response) => {
                     self.keys.mark_success(&key_id);
                     return Ok(ChatResult {
@@ -213,6 +215,8 @@ impl Provider for FrpProvider {
     ) -> Result<ChatStreamResult, GatewayError> {
         reject_images(&request)?;
         let body = self.mapper.build_body(&request, true);
+        // Per-conversation serialization hint for the freepi bridge.
+        let conversation_id = request.conversation_id.clone();
         let mut failed: Vec<FailedKeyAttempt> = Vec::new();
         let mut excluded: Vec<String> = Vec::new();
         let mut last_attempted_key_id: Option<String> = None;
@@ -244,7 +248,7 @@ impl Provider for FrpProvider {
                     continue;
                 }
             };
-            match self.client.send_stream(body.clone(), &cred).await {
+            match self.client.send_stream(body.clone(), &cred, conversation_id.as_deref()).await {
                 Ok(stream) => {
                     self.keys.mark_success(&key_id);
                     return Ok(ChatStreamResult {
@@ -478,6 +482,7 @@ mod tests {
             tool_choice: None,
             mask: None,
             devora_debug_id: None,
+            conversation_id: None,
         }
     }
 

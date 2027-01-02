@@ -248,6 +248,11 @@ async fn chat_completions(
 
     // ── Route to handler ──
 
+    // Attach the gateway key ID as conversation_id so providers that support
+    // per-conversation serialization (e.g. freepi bridge x-conversation-id) can
+    // queue same-key requests instead of racing to 409.
+    provider_request.conversation_id = Some(gw_key.key_id.clone());
+
     if is_streaming {
         streaming::handle_streaming(
             &state,

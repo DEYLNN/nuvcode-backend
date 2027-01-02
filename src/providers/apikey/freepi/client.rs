@@ -51,21 +51,31 @@ impl FrpClient {
         &self,
         builder: reqwest::RequestBuilder,
         cred: &FrpCredential,
+        conversation_id: Option<&str>,
     ) -> reqwest::RequestBuilder {
-        builder
+        let builder = builder
             .header("Authorization", format!("Bearer {}", cred.api_key))
             .header("Content-Type", "application/json")
-            .header("User-Agent", constants::USER_AGENT)
+            .header("User-Agent", constants::USER_AGENT);
+        // Serialization hint for the freepi bridge: requests sharing this ID are
+        // queued instead of racing to a 409 conversation conflict. Only sent
+        // when we actually have one; omitting it lets the bridge treat every
+        // request as its own conversation (all concurrent).
+        match conversation_id {
+            Some(id) if !id.is_empty() => builder.header("x-conversation-id", id),
+            _ => builder,
+        }
     }
 
     pub async fn send_collect(
         &self,
         body: Value,
         cred: &FrpCredential,
+        conversation_id: Option<&str>,
     ) -> Result<ChatCompletionResponse, GatewayError> {
         let url = format!("{}/v1/chat/completions", self.base_url);
         let response = self
-            .headers(self.http.post(&url), cred)
+            .headers(self.http.post(&url), cred, conversation_id)
             .json(&body)
             .send()
             .await
@@ -148,10 +158,11 @@ impl FrpClient {
         &self,
         body: Value,
         cred: &FrpCredential,
+        conversation_id: Option<&str>,
     ) -> Result<BoxStream<'static, Result<ChatCompletionChunk, GatewayError>>, GatewayError> {
         let url = format!("{}/v1/chat/completions", self.base_url);
         let response = self
-            .headers(self.http.post(&url), cred)
+            .headers(self.http.post(&url), cred, conversation_id)
             .json(&body)
             .send()
             .await
